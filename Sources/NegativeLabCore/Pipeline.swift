@@ -33,18 +33,23 @@ public enum Pipeline {
         var split: HalfSplit?
         var crops: [(Int?, CGRect)] = [(nil, detection.frame)]
         var needsReview = !detection.confident
+        var base = detection.base
         if format == .half {
             let s = FrameDetector.splitHalfFrame(in: buffer, frame: detection.frame)
             let rects = FrameDetector.halfRects(frame: detection.frame, split: s)
             split = s
             crops = [(0, rects[0]), (1, rects[1])]
             needsReview = needsReview || !s.confident
+            if base == nil, s.confident {
+                base = FrameDetector.medianRGB(buffer, in: FrameDetector.gapBox(in: buffer, frame: detection.frame, split: s), excluding: nil)
+            }
         }
+        let baseDensity = base.map { FilmAnalyzer.baseDensity($0, filmType: filmType) }
         let frames = crops.map { half, crop in
             DetectedFrame(
                 halfIndex: half,
                 crop: crop,
-                stats: FilmAnalyzer.frameStats(buffer: buffer, region: crop, filmType: filmType),
+                stats: FilmAnalyzer.frameStats(buffer: buffer, region: crop, filmType: filmType, baseDensity: baseDensity),
                 needsReview: needsReview
             )
         }
@@ -52,8 +57,10 @@ public enum Pipeline {
     }
 
     /// Statistics for a (manually changed) crop of an already loaded proxy.
-    public static func stats(proxy: CIImage, crop: CGRect, filmType: FilmType) -> FrameStats {
-        FilmAnalyzer.frameStats(buffer: Renderer.shared.pixelBuffer(from: proxy), region: crop, filmType: filmType)
+    public static func stats(proxy: CIImage, crop: CGRect, filmType: FilmType, baseDensity: SIMD3<Float>?) -> FrameStats {
+        FilmAnalyzer.frameStats(
+            buffer: Renderer.shared.pixelBuffer(from: proxy), region: crop, filmType: filmType, baseDensity: baseDensity
+        )
     }
 
     /// Black/white densities for every frame; with roll consistency the color balance is shared.

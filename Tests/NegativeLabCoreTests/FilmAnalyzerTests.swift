@@ -49,10 +49,31 @@ final class FilmAnalyzerTests: XCTestCase {
         let skewed = FrameStats(low: SIMD3(0.5, 0.4, 0.6), high: SIMD3(1.5, 1.4, 1.6))
         let roll = FilmAnalyzer.rollBalance([normal, normal, skewed])!
         let a = FilmAnalyzer.resolve(skewed, roll: roll)
-        // Offsets come from the roll (-0.2, 0, +0.2), centered on the frame's own mean.
-        let meanLow: Float = (0.5 + 0.4 + 0.6) / 3
-        assertClose(a.dLow, SIMD3(meanLow - 0.2, meanLow, meanLow + 0.2), 1e-5)
+        // Offsets come from the roll (-0.2, 0, +0.2); levels are placed so no channel clips.
+        assertClose(a.dLow, SIMD3(0.2, 0.4, 0.6), 1e-5)
+        assertClose(a.dHigh, SIMD3(1.5, 1.7, 1.9), 1e-5)
         assertClose(roll.base, SIMD3(0.2, 0.4, 0.6), 1e-6)
+    }
+
+    func testMeasuredFilmBaseSetsShadowBalance() {
+        // Picture has no neutral shadows, but the rebate gives the true black color.
+        let s = FrameStats(low: SIMD3(0.6, 1.15, 1.0), high: SIMD3(1.4, 1.8, 2.3), base: SIMD3(0.1, 0.4, 0.7))
+        let a = FilmAnalyzer.resolve(s, roll: nil)
+        assertClose(a.dLow, SIMD3(0.4, 0.7, 1.0), 1e-5)
+        assertClose(a.dHigh, s.high, 1e-5)
+    }
+
+    func testRollUsesMedianMeasuredBase() {
+        let a = FrameStats(low: SIMD3(0.6, 1.15, 1.0), high: SIMD3(1.4, 1.8, 2.3), base: SIMD3(0.1, 0.4, 0.7))
+        let b = FrameStats(low: SIMD3(0.3, 0.6, 0.9), high: SIMD3(1.4, 1.8, 2.3), base: nil)
+        let roll = FilmAnalyzer.rollBalance([a, b])!
+        assertClose(roll.base, SIMD3(0.1, 0.4, 0.7), 1e-6)
+        assertClose(roll.lowOffset, SIMD3(-0.3, 0, 0.3), 1e-6)
+    }
+
+    func testBaseDensityForBlackAndWhiteIsGray() {
+        let d = FilmAnalyzer.baseDensity(SIMD3(0.3, 0.2, 0.1), filmType: .bwNegative)
+        assertClose(d, SIMD3(repeating: FilmAnalyzer.density(0.2)), 1e-6)
     }
 
     func testRollBalanceIsNilForNoFrames() {

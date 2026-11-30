@@ -28,7 +28,9 @@ final class NegativeConverterTests: XCTestCase {
         let out = render(stripNegative(), spec)
         XCTAssertEqual(out.width, 30)
         assertClose(out.rgb(x: 5, y: 5), SIMD3(repeating: 0), 5e-3)
-        assertClose(out.rgb(x: 15, y: 5), SIMD3(repeating: pow(0.5, 2.2)), 5e-3)
+        let mid = ToneMapper(analysis: analysis(), adjustments: Adjustments()).value(base.x * pow(10, -0.5), channel: 0)
+        XCTAssertGreaterThan(mid, 0.05)
+        assertClose(out.rgb(x: 15, y: 5), SIMD3(repeating: mid), 5e-3)
         assertClose(out.rgb(x: 25, y: 5), SIMD3(repeating: 1), 5e-3)
     }
 
@@ -40,7 +42,7 @@ final class NegativeConverterTests: XCTestCase {
         let p = render(b, spec).rgb(x: 5, y: 5)
         XCTAssertEqual(p.x, p.y, accuracy: 2e-3)
         XCTAssertEqual(p.y, p.z, accuracy: 2e-3)
-        XCTAssertEqual(p.x, pow(0.5, 2.2), accuracy: 5e-3)
+        XCTAssertEqual(p.x, ToneMapper(analysis: a, adjustments: Adjustments()).value(0.2, channel: 0), accuracy: 5e-3)
     }
 
     func testCropUsesTopLeftUnitCoordinates() {

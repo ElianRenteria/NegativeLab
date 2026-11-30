@@ -2929,3 +2929,9 @@ git commit -m "build: add app bundle script"
 
 - Spec coverage: RAW decode (Task 5), frame detection + half-frame split (Task 4), film analysis/inversion/range (Tasks 2, 3, 6), roll consistency (Tasks 2, 8), output formats/naming/metadata/no-overwrite (Task 7), modules (all), performance proxies + bounded export concurrency (Tasks 8, 9), error tiles + review flags + per-file export errors (Tasks 9, 10), tests (Tasks 2–8), app flow (Tasks 9–11). Slides, presets, dust removal and sessions are Plan 2.
 - Deviations from the spec, all intentional: the half-frame split is adjusted with a slider rather than by dragging a line on the image; crop is nudged with per-edge buttons; previews appear after the whole batch is analyzed (roll balance needs every frame) rather than one by one; TIFF/JPEG/PNG scans are also accepted because the loader falls back to them for free.
+- Changes made during execution, after checking a converted synthetic negative by eye:
+  - Film base is measured from the rebate (or half-frame gap) when visible and used as the shadow color reference (`FrameDetection.base`, `FrameStats.base`, `FilmAnalyzer.baseDensity`). Per-channel black points taken from picture content alone gave strong casts on scenes without neutral shadows.
+  - `FilmAnalyzer.resolve` places black/white levels so no channel clips beyond its percentiles.
+  - `ToneMapper` converts normalized density to scene-linear light (film gamma 0.6) before the display curve; exposure is in true stops. Mapping density straight to display brightness was washed out.
+  - The app uses a single `Window` scene with an `AppDelegate`, and `Info.plist` declares document types, so scans can be opened from Finder or dropped on the Dock icon.
+  - The code blocks above for `FilmAnalyzer`, `FrameDetector`, `ToneMapper`, `Pipeline`, `NegativeLabApp` and their tests predate these changes; the repository is the source of truth.

@@ -5,16 +5,20 @@ import Foundation
 public struct FrameStats: Equatable, Codable, Sendable {
     public var low: SIMD3<Float>
     public var high: SIMD3<Float>
+    /// Density of unexposed film measured from the rebate or frame gap, when one was visible.
+    public var base: SIMD3<Float>?
 
-    public init(low: SIMD3<Float>, high: SIMD3<Float>) {
+    public init(low: SIMD3<Float>, high: SIMD3<Float>, base: SIMD3<Float>? = nil) {
         self.low = low
         self.high = high
+        self.base = base
     }
 }
 
 /// Color balance shared by every frame of a roll.
 public struct RollBalance: Equatable, Sendable {
-    /// Film base density per channel: the lowest density seen anywhere on the roll.
+    /// Film base density per channel: measured from rebates when visible, otherwise the
+    /// lowest density seen anywhere on the roll.
     public var base: SIMD3<Float>
     /// Per-channel offset of the black point from the frame's channel mean.
     public var lowOffset: SIMD3<Float>
@@ -41,11 +45,14 @@ public enum FilmAnalyzer {
         -log10(max(t, minTransmittance))
     }
 
-    public static func frameStats(buffer b: PixelBuffer, region: CGRect, filmType: FilmType) -> FrameStats {
+    /// - Parameter baseDensity: measured film base density, passed through to the result.
+    public static func frameStats(
+        buffer b: PixelBuffer, region: CGRect, filmType: FilmType, baseDensity: SIMD3<Float>? = nil
+    ) -> FrameStats {
         let inner = region.insetBy(dx: region.width * analysisInset, dy: region.height * analysisInset)
         let box = b.box(forUnit: inner)
         let count = box.width * box.height
-        guard count > 0 else { return FrameStats(low: .zero, high: SIMD3(repeating: 1)) }
+        guard count > 0 else { return FrameStats(low: .zero, high: SIMD3(repeating: 1), base: baseDensity) }
 
         var channels = [[Float]](repeating: [], count: 3)
         for c in 0..<3 { channels[c].reserveCapacity(count) }
@@ -66,7 +73,13 @@ public enum FilmAnalyzer {
             low[c] = pick(channels[c], lowPercentile)
             high[c] = pick(channels[c], highPercentile)
         }
-        return FrameStats(low: low, high: high)
+        return FrameStats(low: low, high: high, base: baseDensity)
+    }
+
+    /// Density of a measured film base color (linear transmittance).
+    public static func baseDensity(_ base: SIMD3<Float>, filmType: FilmType) -> SIMD3<Float> {
+        let v = filmType == .bwNegative ? SIMD3(repeating: mean(base)) : base
+        return SIMD3(density(v.x), density(v.y), density(v.z))
     }
 
     public static func rollBalance(_ stats: [FrameStats]) -> RollBalance? {
@@ -74,34 +87,45 @@ public enum FilmAnalyzer {
         var base = SIMD3<Float>()
         var lowOffset = SIMD3<Float>()
         var highOffset = SIMD3<Float>()
+        let measured = stats.compactMap(\.base)
         for c in 0..<3 {
-            base[c] = stats.map { $0.low[c] }.min()!
+            base[c] = measured.isEmpty ? stats.map { $0.low[c] }.min()! : median(measured.map { $0[c] })
             lowOffset[c] = median(stats.map { $0.low[c] - mean($0.low) })
             highOffset[c] = median(stats.map { $0.high[c] - mean($0.high) })
         }
+        // Unexposed film is a true black, so a measured base gives the shadow balance directly.
+        if !measured.isEmpty { lowOffset = centered(base) }
         return RollBalance(base: base, lowOffset: lowOffset, highOffset: highOffset)
     }
 
+    /// Black and white densities for one frame.
+    ///
+    /// The color balance is a pair of zero-mean per-channel offsets (shadows, highlights):
+    /// from the roll when given, else from the frame's measured film base, else from the
+    /// frame's own percentiles. The levels are then placed so no channel clips beyond its
+    /// percentiles.
     public static func resolve(_ stats: FrameStats, roll: RollBalance?) -> FilmAnalysis {
-        let frameLow = mean(stats.low)
-        let frameHigh = mean(stats.high)
-        var dLow = stats.low
-        var dHigh = stats.high
-        var baseMean = frameLow
+        var lowOffset = centered(stats.base ?? stats.low)
+        var highOffset = centered(stats.high)
+        var baseLevel = stats.base.map(mean)
         if let roll {
-            dLow = SIMD3(repeating: frameLow) + roll.lowOffset
-            dHigh = SIMD3(repeating: frameHigh) + roll.highOffset
-            baseMean = min(frameLow, mean(roll.base))
+            lowOffset = roll.lowOffset
+            highOffset = roll.highOffset
+            baseLevel = mean(roll.base)
         }
-        let range = frameHigh - frameLow
+        var lowLevel = (stats.low - lowOffset).min()
+        var highLevel = (stats.high - highOffset).max()
+        let range = highLevel - lowLevel
         if range < minRange {
             let deficit = minRange - range
-            let down = min(deficit, frameLow - baseMean)
-            dLow -= SIMD3(repeating: down)
-            dHigh += SIMD3(repeating: deficit - down)
+            let down = min(deficit, max(0, lowLevel - (baseLevel ?? lowLevel)))
+            lowLevel -= down
+            highLevel += deficit - down
         }
-        return FilmAnalysis(dLow: dLow, dHigh: dHigh)
+        return FilmAnalysis(dLow: SIMD3(repeating: lowLevel) + lowOffset, dHigh: SIMD3(repeating: highLevel) + highOffset)
     }
+
+    static func centered(_ v: SIMD3<Float>) -> SIMD3<Float> { v - SIMD3(repeating: mean(v)) }
 
     static func mean(_ v: SIMD3<Float>) -> Float { (v.x + v.y + v.z) / 3 }
 

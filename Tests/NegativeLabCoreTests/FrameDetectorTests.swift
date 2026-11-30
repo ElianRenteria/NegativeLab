@@ -13,6 +13,11 @@ final class FrameDetectorTests: XCTestCase {
         XCTAssertEqual(d.frame.maxY, 0.85, accuracy: 0.012)
     }
 
+    func testMeasuresFilmBaseFromRebate() throws {
+        let d = FrameDetector.detectFrame(in: TestSupport.scan(base: SIMD3(0.8, 0.5, 0.3)))
+        assertClose(try XCTUnwrap(d.base), SIMD3(0.8, 0.5, 0.3), 1e-5)
+    }
+
     func testBrightPictureAreaIsNotMistakenForRebate() {
         // Left third of the picture is unexposed (as bright as film base).
         let b = TestSupport.scan(image: { x, y in
@@ -37,6 +42,7 @@ final class FrameDetectorTests: XCTestCase {
         XCTAssertTrue(d.confident)
         XCTAssertGreaterThan(d.frame.width, 0.97)
         XCTAssertGreaterThan(d.frame.height, 0.97)
+        XCTAssertNil(d.base)
     }
 
     /// 400x200 buffer, full-frame picture with a bright gap column band.

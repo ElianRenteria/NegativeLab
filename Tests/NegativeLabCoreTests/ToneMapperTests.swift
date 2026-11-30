@@ -19,7 +19,26 @@ final class ToneMapperTests: XCTestCase {
         let mids = (0..<3).map { m.value(transmittance((analysis.dLow[$0] + analysis.dHigh[$0]) / 2), channel: $0) }
         XCTAssertEqual(mids[0], mids[1], accuracy: 1e-4)
         XCTAssertEqual(mids[1], mids[2], accuracy: 1e-4)
-        XCTAssertEqual(mids[0], pow(0.5, ToneMapper.displayGamma), accuracy: 1e-3)
+        // Range 1.0 density / film gamma 0.6 = 1.667 decades; mid density is well below mid gray.
+        XCTAssertEqual(m.sceneRange, 1 / ToneMapper.filmGamma, accuracy: 1e-4)
+        XCTAssertGreaterThan(mids[0], 0.05)
+        XCTAssertLessThan(mids[0], 0.2)
+    }
+
+    func testSceneLinearEndpointsAndDecades() {
+        XCTAssertEqual(ToneMapper.sceneLinear(0, range: 2), 0, accuracy: 1e-6)
+        XCTAssertEqual(ToneMapper.sceneLinear(1, range: 2), 1, accuracy: 1e-6)
+        // Half way down a 2-decade range is one decade: 0.1, less the black pin.
+        XCTAssertEqual(ToneMapper.sceneLinear(0.5, range: 2), (0.1 - 0.01) / 0.99, accuracy: 1e-6)
+        XCTAssertEqual(ToneMapper.sceneLinear(-1, range: 2), 0, accuracy: 1e-6)
+        XCTAssertEqual(ToneMapper.sceneLinear(2, range: 2), 1, accuracy: 1e-6)
+    }
+
+    func testSceneRangeIsClamped() {
+        let flat = FilmAnalysis(dLow: .zero, dHigh: SIMD3(repeating: 0.1))
+        let huge = FilmAnalysis(dLow: .zero, dHigh: SIMD3(repeating: 5))
+        XCTAssertEqual(ToneMapper(analysis: flat, adjustments: Adjustments()).sceneRange, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(ToneMapper(analysis: huge, adjustments: Adjustments()).sceneRange, 3.0, accuracy: 1e-6)
     }
 
     func testDenserNegativeIsBrighterPositive() {
@@ -46,7 +65,7 @@ final class ToneMapperTests: XCTestCase {
         let flat = ToneMapper(analysis: analysis, adjustments: Adjustments())
         let punchy = ToneMapper(analysis: analysis, adjustments: adj)
         XCTAssertLessThan(punchy.value(transmittance(0.45), channel: 0), flat.value(transmittance(0.45), channel: 0))
-        XCTAssertGreaterThan(punchy.value(transmittance(0.95), channel: 0), flat.value(transmittance(0.95), channel: 0))
+        XCTAssertGreaterThan(punchy.value(transmittance(1.15), channel: 0), flat.value(transmittance(1.15), channel: 0))
     }
 
     func testWarmthRaisesRedAndLowersBlue() {

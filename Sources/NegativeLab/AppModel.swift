@@ -275,7 +275,7 @@ final class AppModel: ObservableObject {
     private func setCrop(_ id: FilmFrame.ID, _ crop: CGRect) {
         guard let i = index(id), let proxy = source(frames[i].sourceID)?.proxy else { return }
         frames[i].geometry.crop = crop
-        frames[i].stats = Pipeline.stats(proxy: proxy, crop: crop, filmType: filmType)
+        frames[i].stats = Pipeline.stats(proxy: proxy, crop: crop, filmType: filmType, baseDensity: frames[i].stats?.base)
         frames[i].needsReview = false
         Task {
             await updateAnalyses()

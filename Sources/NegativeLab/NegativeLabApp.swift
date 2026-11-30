@@ -1,18 +1,30 @@
+import AppKit
 import SwiftUI
+
+/// Owns the model so files opened from Finder or dropped on the Dock icon reach it.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    @MainActor lazy var model = AppModel()
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        Task { @MainActor in model.add(urls: urls) }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}
 
 @main
 struct NegativeLabApp: App {
-    @StateObject private var model = AppModel()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     var body: some Scene {
-        WindowGroup("NegativeLab") {
+        Window("NegativeLab", id: "main") {
             ContentView()
-                .environmentObject(model)
+                .environmentObject(delegate.model)
                 .frame(minWidth: 960, minHeight: 620)
         }
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Open Scans…") { model.openPanel() }
+                Button("Open Scans…") { delegate.model.openPanel() }
                     .keyboardShortcut("o")
             }
         }

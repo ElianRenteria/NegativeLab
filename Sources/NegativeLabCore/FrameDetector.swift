@@ -6,10 +6,13 @@ public struct FrameDetection: Equatable, Sendable {
     public var frame: CGRect
     /// False when detection fell back to a default.
     public var confident: Bool
+    /// Color of unexposed film (linear transmittance) measured from the rebate, when visible.
+    public var base: SIMD3<Float>?
 
-    public init(frame: CGRect, confident: Bool) {
+    public init(frame: CGRect, confident: Bool, base: SIMD3<Float>? = nil) {
         self.frame = frame
         self.confident = confident
+        self.base = base
     }
 }
 
@@ -61,14 +64,46 @@ public enum FrameDetector {
         let brightLimit = rebateThreshold * percentile(b, box, 0.99)
         let (left, right) = trimBright(profile(b, box, columns: true, q: 0.5), atLeast: brightLimit)
         let (top, bottom) = trimBright(profile(b, box, columns: false, q: 0.5), atLeast: brightLimit)
+        let outer = box
         box = PixelBox(x0: box.x0 + left, y0: box.y0 + top, x1: box.x1 - right, y1: box.y1 - bottom)
 
         let rect = b.unitRect(for: box)
         guard rect.width * rect.height >= minArea else { return fallback }
         return FrameDetection(
             frame: rect.insetBy(dx: rect.width * edgeInset, dy: rect.height * edgeInset),
-            confident: true
+            confident: true,
+            base: medianRGB(b, in: outer, excluding: box)
         )
+    }
+
+    /// Per-channel median of the pixels in `outer` that are not in `inner`; nil when there are too few.
+    public static func medianRGB(_ b: PixelBuffer, in outer: PixelBox, excluding inner: PixelBox?) -> SIMD3<Float>? {
+        var channels = [[Float]](repeating: [], count: 3)
+        for y in outer.y0..<outer.y1 {
+            for x in outer.x0..<outer.x1 {
+                if let inner, x >= inner.x0, x < inner.x1, y >= inner.y0, y < inner.y1 { continue }
+                let v = b.rgb(x: x, y: y)
+                channels[0].append(v.x)
+                channels[1].append(v.y)
+                channels[2].append(v.z)
+            }
+        }
+        guard channels[0].count >= 50 else { return nil }
+        var out = SIMD3<Float>()
+        for c in 0..<3 {
+            channels[c].sort()
+            out[c] = channels[c][channels[c].count / 2]
+        }
+        return out
+    }
+
+    /// Pixel box of the gap between two half frames.
+    public static func gapBox(in b: PixelBuffer, frame: CGRect, split: HalfSplit) -> PixelBox {
+        let half = split.gap / 2
+        let rect = split.horizontal
+            ? CGRect(x: split.position - half, y: frame.minY, width: split.gap, height: frame.height)
+            : CGRect(x: frame.minX, y: split.position - half, width: frame.width, height: split.gap)
+        return b.box(forUnit: rect)
     }
 
     public static func splitHalfFrame(in b: PixelBuffer, frame: CGRect) -> HalfSplit {
