@@ -127,3 +127,14 @@ Lightroom integration, manual dust spotting/healing brush, user-created presets 
 3. Slide mode and film stock presets.
 4. Dust removal.
 5. Sessions.
+
+## As built (differences from the text above)
+
+- **Film base**: measured from the rebate or half-frame gap when one is visible and used as the shadow color reference; picture percentiles are the fallback. Tone mapping converts density to scene-linear light (film gamma 0.6) before the display curve.
+- **Dust removal**: uses morphological opening/closing (Core Image built-ins) instead of a median filter. The radius limits the size of what is removed; there is no separate blob-shape test.
+- **Presets**: definitions are JSON embedded in `FilmPresets.swift` rather than a separate bundled file (a hand-assembled `.app` cannot use SwiftPM resource bundles cleanly). B&W presets change contrast and fade only; there is no channel mix.
+- **Sessions**: store plain file paths. The app is not sandboxed, so security-scoped bookmarks are unnecessary.
+- **Editor**: half-frame split is a slider and crop is nudged per edge with buttons, not dragged on the image.
+- **Grid**: previews appear after the whole batch is analyzed, because roll balance needs every frame.
+- **Input**: TIFF, JPEG and PNG scans are also accepted. Scans can be opened from Finder ("Open With") or dropped on the Dock icon.
+- **Not yet verified**: decoding of real camera RAW files and conversion quality on real film. All checks so far used synthetic negatives.

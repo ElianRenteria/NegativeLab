@@ -214,17 +214,20 @@ public enum FrameDetector {
         return (lo, hi)
     }
 
-    /// Count of leading and trailing entries at or above `limit`. A run that does not end
-    /// within `maxRebate` of the length is picture content and counts as zero.
+    /// Width of the bright band at the start and at the end of a profile. A band may begin
+    /// after a few blurred transition entries (the holder's soft edge). A band that does not
+    /// end within `maxRebate` of the length is picture content and counts as zero.
     static func trimBright(_ p: [Float], atLeast limit: Float) -> (Int, Int) {
         let cap = Int(Double(p.count) * maxRebate)
-        var lo = 0
-        while lo < cap, p[lo] >= limit { lo += 1 }
-        if lo >= cap { lo = 0 }
-        var hi = 0
-        while hi < cap, p[p.count - 1 - hi] >= limit { hi += 1 }
-        if hi >= cap { hi = 0 }
-        return (lo, hi)
+        let slack = max(2, p.count / 200)
+        func band(_ at: (Int) -> Float) -> Int {
+            var i = 0
+            while i < slack, i < cap, at(i) < limit { i += 1 }
+            guard i < cap, at(i) >= limit else { return 0 }
+            while i < cap, at(i) >= limit { i += 1 }
+            return i >= cap ? 0 : i
+        }
+        return (band { p[$0] }, band { p[p.count - 1 - $0] })
     }
 
     static func boxBlur(_ p: [Float], radius: Int) -> [Float] {

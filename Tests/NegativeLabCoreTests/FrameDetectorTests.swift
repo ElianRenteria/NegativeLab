@@ -13,6 +13,21 @@ final class FrameDetectorTests: XCTestCase {
         XCTAssertEqual(d.frame.maxY, 0.85, accuracy: 0.012)
     }
 
+    func testSoftHolderEdgeDoesNotHideTheRebate() throws {
+        // A real scan's holder edge is blurred: one dim column/row between holder and rebate.
+        var b = TestSupport.scan()
+        b.fill(PixelBox(x0: 20, y0: 20, x1: 21, y1: 180), SIMD3(repeating: 0.05))
+        b.fill(PixelBox(x0: 279, y0: 20, x1: 280, y1: 180), SIMD3(repeating: 0.05))
+        b.fill(PixelBox(x0: 20, y0: 20, x1: 280, y1: 21), SIMD3(repeating: 0.05))
+        b.fill(PixelBox(x0: 20, y0: 179, x1: 280, y1: 180), SIMD3(repeating: 0.05))
+        let d = FrameDetector.detectFrame(in: b)
+        XCTAssertEqual(d.frame.minX, 0.1, accuracy: 0.012)
+        XCTAssertEqual(d.frame.maxX, 0.9, accuracy: 0.012)
+        XCTAssertEqual(d.frame.minY, 0.15, accuracy: 0.012)
+        XCTAssertEqual(d.frame.maxY, 0.85, accuracy: 0.012)
+        assertClose(try XCTUnwrap(d.base), SIMD3(repeating: 0.8), 1e-5)
+    }
+
     func testMeasuresFilmBaseFromRebate() throws {
         let d = FrameDetector.detectFrame(in: TestSupport.scan(base: SIMD3(0.8, 0.5, 0.3)))
         assertClose(try XCTUnwrap(d.base), SIMD3(0.8, 0.5, 0.3), 1e-5)

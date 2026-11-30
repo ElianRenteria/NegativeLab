@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreImage
 import NegativeLabCore
 import SwiftUI
@@ -18,6 +19,10 @@ struct FilmFrame: Identifiable {
     var halfIndex: Int?
     var geometry: FrameGeometry
     var adjustments = Adjustments()
+    /// nil = use the batch look.
+    var presetID: String?
+    /// nil = use the batch dust setting.
+    var dust: DustStrength?
     var stats: FrameStats?
     var analysis: FilmAnalysis?
     var thumbnail: CGImage?
@@ -54,6 +59,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var filmType: FilmType = .colorNegative
     @Published private(set) var format: FrameFormat = .full
     @Published private(set) var rollConsistency = true
+    /// Batch film stock look; frames can override it.
+    @Published private(set) var presetID = FilmPresets.neutralID
+    /// Batch dust removal strength; frames can override it.
+    @Published private(set) var dust: DustStrength = .off
+    /// Editor only: tint detected dust instead of removing it.
+    @Published var showDustMask = false
+    @Published private(set) var sessions: [Session] = []
     @Published var selection: FilmFrame.ID?
     /// Non-nil while background work is running.
     @Published var status: String?
@@ -62,6 +74,22 @@ final class AppModel: ObservableObject {
     @Published private(set) var hiResVersion = 0
 
     private var hiRes: (sourceID: UUID, image: CIImage)?
+
+    private let store = SessionStore()
+    private var sessionID: UUID?
+    private var sessionName = ""
+    private var lastSaved: Session?
+    private var autosave: AnyCancellable?
+
+    init() {
+        sessions = store.list()
+        // Save shortly after any change settles.
+        autosave = objectWillChange
+            .debounce(for: .seconds(1), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.saveSession() }
+            }
+    }
 
     static let cropStep: CGFloat = 0.005
     static let minCrop: CGFloat = 0.05
@@ -79,8 +107,14 @@ final class AppModel: ObservableObject {
 
     private func spec(for frame: FilmFrame) -> FrameSpec? {
         guard let analysis = frame.analysis else { return nil }
-        return FrameSpec(geometry: frame.geometry, filmType: filmType, analysis: analysis, adjustments: frame.adjustments)
+        return FrameSpec(
+            geometry: frame.geometry, filmType: filmType, analysis: analysis, adjustments: frame.adjustments,
+            look: FilmPresets.look(id: frame.presetID ?? presetID, film: filmType),
+            dust: effectiveDust(frame)
+        )
     }
+
+    func effectiveDust(_ frame: FilmFrame) -> DustStrength { frame.dust ?? dust }
 
     // MARK: - Adding files
 
@@ -128,6 +162,11 @@ final class AppModel: ObservableObject {
         let existing = Set(sources.map(\.url))
         let new = Self.expand(urls).filter { !existing.contains($0) }.map { ScanSource(url: $0) }
         guard !new.isEmpty else { return }
+        if sessionID == nil {
+            sessionID = UUID()
+            sessionName = new[0].url.deletingLastPathComponent().lastPathComponent
+            lastSaved = nil
+        }
         sources.append(contentsOf: new)
         Task { await analyze(sourceIDs: new.map(\.id)) }
     }
@@ -138,6 +177,9 @@ final class AppModel: ObservableObject {
         selection = nil
         hiRes = nil
         exportErrors = []
+        showDustMask = false
+        sessionID = nil
+        lastSaved = nil
     }
 
     // MARK: - Batch settings
@@ -145,6 +187,7 @@ final class AppModel: ObservableObject {
     func setFilmType(_ value: FilmType) {
         guard value != filmType else { return }
         filmType = value
+        presetID = FilmPresets.neutralID // looks are specific to a film type
         reanalyzeAll()
     }
 
@@ -158,6 +201,23 @@ final class AppModel: ObservableObject {
         guard value != rollConsistency else { return }
         rollConsistency = value
         Task { await updateAnalyses() }
+    }
+
+    func setPreset(_ id: String) {
+        guard id != presetID else { return }
+        presetID = id
+        rerenderAll()
+    }
+
+    func setDust(_ value: DustStrength) {
+        guard value != dust else { return }
+        dust = value
+        rerenderAll()
+    }
+
+    private func rerenderAll() {
+        let ids = frames.map(\.id)
+        Task { for id in ids { await renderThumbnail(id) } }
     }
 
     private func reanalyzeAll() {
@@ -241,7 +301,9 @@ final class AppModel: ObservableObject {
     /// Re-resolves black/white points for every frame and re-renders the thumbnails that changed.
     private func updateAnalyses() async {
         let indices = frames.indices.filter { frames[$0].stats != nil }
-        let resolved = Pipeline.resolveAll(indices.map { frames[$0].stats! }, rollConsistency: rollConsistency)
+        let resolved = Pipeline.resolveAll(
+            indices.map { frames[$0].stats! }, rollConsistency: rollConsistency, filmType: filmType
+        )
         var changed: [FilmFrame.ID] = []
         for (k, i) in indices.enumerated() where frames[i].analysis != resolved[k] || frames[i].thumbnail == nil {
             frames[i].analysis = resolved[k]
@@ -265,18 +327,28 @@ final class AppModel: ObservableObject {
         Task { await renderThumbnail(id) }
     }
 
+    /// Copies tone, color, look and dust settings (never crop or split) to every frame.
     func applyAdjustmentsToAll(from id: FilmFrame.ID) {
-        guard let adjustments = frame(id)?.adjustments else { return }
-        for i in frames.indices { frames[i].adjustments = adjustments }
-        let ids = frames.map(\.id)
-        Task { for id in ids { await renderThumbnail(id) } }
+        guard let source = frame(id) else { return }
+        for i in frames.indices {
+            frames[i].adjustments = source.adjustments
+            frames[i].presetID = source.presetID
+            frames[i].dust = source.dust
+        }
+        rerenderAll()
     }
 
-    private func setCrop(_ id: FilmFrame.ID, _ crop: CGRect) {
-        guard let i = index(id), let proxy = source(frames[i].sourceID)?.proxy else { return }
+    /// Sets a frame's crop and recomputes its statistics. Does not re-render.
+    private func applyCrop(_ i: Int, _ crop: CGRect) {
+        guard let proxy = source(frames[i].sourceID)?.proxy else { return }
         frames[i].geometry.crop = crop
         frames[i].stats = Pipeline.stats(proxy: proxy, crop: crop, filmType: filmType, baseDensity: frames[i].stats?.base)
         frames[i].needsReview = false
+    }
+
+    private func setCrop(_ id: FilmFrame.ID, _ crop: CGRect) {
+        guard let i = index(id) else { return }
+        applyCrop(i, crop)
         Task {
             await updateAnalyses()
             await renderThumbnail(id)
@@ -347,7 +419,78 @@ final class AppModel: ObservableObject {
         } else {
             return nil
         }
-        return await Task.detached { Pipeline.renderCGImage(linear: linear, spec: spec) }.value
+        let showMask = showDustMask
+        return await Task.detached { Pipeline.renderCGImage(linear: linear, spec: spec, showDustMask: showMask) }.value
+    }
+
+    // MARK: - Sessions
+
+    private func saveSession() {
+        guard let sessionID, status == nil, !sources.isEmpty else { return }
+        var session = Session(
+            id: sessionID, name: sessionName, updatedAt: Date(timeIntervalSince1970: 0),
+            filmType: filmType, format: format, rollConsistency: rollConsistency, presetID: presetID, dust: dust,
+            sources: sources.map { SessionSource(path: $0.url.path, splitPosition: $0.split.map { Double($0.position) }) },
+            frames: frames.compactMap { f in
+                source(f.sourceID).map {
+                    SessionFrame(sourcePath: $0.url.path, halfIndex: f.halfIndex, geometry: f.geometry,
+                                 adjustments: f.adjustments, presetID: f.presetID, dust: f.dust)
+                }
+            }
+        )
+        guard session != lastSaved else { return }
+        lastSaved = session
+        session.updatedAt = Date()
+        try? store.save(session)
+        sessions = store.list()
+    }
+
+    /// Reopens a saved session: re-analyzes its scans, then puts the saved edits back.
+    func open(_ session: Session) {
+        removeAll()
+        sessionID = session.id
+        sessionName = session.name
+        filmType = session.filmType
+        format = session.format
+        rollConsistency = session.rollConsistency
+        presetID = session.presetID
+        dust = session.dust
+        sources = session.sources.map { ScanSource(url: URL(fileURLWithPath: $0.path)) }
+        let ids = sources.map(\.id)
+        Task {
+            await analyze(sourceIDs: ids)
+            restoreEdits(from: session)
+            await updateAnalyses()
+            for id in frames.map(\.id) { await renderThumbnail(id) }
+        }
+    }
+
+    private func restoreEdits(from session: Session) {
+        for saved in session.sources {
+            guard let position = saved.splitPosition,
+                  let si = sources.firstIndex(where: { $0.url.path == saved.path }),
+                  var split = sources[si].split, abs(split.position - CGFloat(position)) > 1e-6
+            else { continue }
+            split.position = CGFloat(position)
+            split.confident = true
+            sources[si].split = split
+        }
+        for saved in session.frames {
+            guard let i = frames.firstIndex(where: {
+                $0.halfIndex == saved.halfIndex && source($0.sourceID)?.url.path == saved.sourcePath
+            }) else { continue }
+            if frames[i].geometry.crop != saved.geometry.crop { applyCrop(i, saved.geometry.crop) }
+            frames[i].geometry = saved.geometry
+            frames[i].adjustments = saved.adjustments
+            frames[i].presetID = saved.presetID
+            frames[i].dust = saved.dust
+        }
+    }
+
+    func deleteSession(_ id: UUID) {
+        try? store.delete(id: id)
+        if id == sessionID { sessionID = nil }
+        sessions = store.list()
     }
 
     // MARK: - Export

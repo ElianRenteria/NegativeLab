@@ -9,6 +9,9 @@ private struct PreviewKey: Equatable {
     var analysis: FilmAnalysis?
     var filmType: FilmType
     var hiResVersion: Int
+    var presetID: String
+    var dust: DustStrength
+    var showDustMask: Bool
 }
 
 struct EditorView: View {
@@ -44,7 +47,9 @@ struct EditorView: View {
             }
             .task(id: PreviewKey(
                 id: frame.id, geometry: frame.geometry, adjustments: frame.adjustments,
-                analysis: frame.analysis, filmType: model.filmType, hiResVersion: model.hiResVersion
+                analysis: frame.analysis, filmType: model.filmType, hiResVersion: model.hiResVersion,
+                presetID: frame.presetID ?? model.presetID, dust: model.effectiveDust(frame),
+                showDustMask: model.showDustMask
             )) {
                 if let image = await model.editorImage(for: frameID), !Task.isCancelled {
                     preview = image
@@ -98,6 +103,28 @@ private struct Inspector: View {
                         Button("Apply to All") { model.applyAdjustmentsToAll(from: frame.id) }
                             .help("Copy these tone and color settings to every frame")
                     }
+                }
+
+                section("Look & Dust") {
+                    Picker("Look", selection: Binding(
+                        get: { frame.presetID },
+                        set: { value in model.update(frame.id) { $0.presetID = value } }
+                    )) {
+                        Text("Batch setting").tag(String?.none)
+                        Divider()
+                        ForEach(FilmPresets.presets(for: model.filmType)) { Text($0.name).tag(String?.some($0.id)) }
+                    }
+                    Picker("Dust", selection: Binding(
+                        get: { frame.dust },
+                        set: { value in model.update(frame.id) { $0.dust = value } }
+                    )) {
+                        Text("Batch setting").tag(DustStrength?.none)
+                        Divider()
+                        ForEach(DustStrength.allCases, id: \.self) { Text($0.label).tag(DustStrength?.some($0)) }
+                    }
+                    Toggle("Show what dust removal changes", isOn: $model.showDustMask)
+                        .disabled(model.effectiveDust(frame) == .off)
+                        .help("Marks in red the pixels that will be replaced")
                 }
 
                 section("Orientation") {

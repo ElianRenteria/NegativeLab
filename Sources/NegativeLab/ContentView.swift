@@ -43,16 +43,27 @@ struct ContentView: View {
                     ForEach(FrameFormat.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
                 .help("Half frame splits each scan into two pictures")
+                Picker("Look", selection: Binding(get: { model.presetID }, set: { model.setPreset($0) })) {
+                    ForEach(FilmPresets.presets(for: model.filmType)) { Text($0.name).tag($0.id) }
+                }
+                .help("Film stock look for the batch. Hand-tuned approximations.")
+                Picker("Dust", selection: Binding(get: { model.dust }, set: { model.setDust($0) })) {
+                    ForEach(DustStrength.allCases, id: \.self) { Text("Dust: \($0.label)").tag($0) }
+                }
+                .help("Automatic dust removal. Can also erase small real highlights, so check a frame first.")
                 Toggle("Match roll", isOn: Binding(get: { model.rollConsistency }, set: { model.setRollConsistency($0) }))
                     .toggleStyle(.checkbox)
                     .help("Share one color balance across all frames. Turn off when the batch mixes different rolls.")
             }
             ToolbarItemGroup(placement: .primaryAction) {
                 Button("Add Scans", systemImage: "plus") { model.openPanel() }
-                Button("Clear", systemImage: "trash") { model.removeAll() }
+                    .help("Add scans")
+                Button("Close Batch", systemImage: "xmark.circle") { model.removeAll() }
                     .disabled(model.sources.isEmpty || model.status != nil)
+                    .help("Close this batch. It stays in Recent Sessions.")
                 Button("Export All", systemImage: "square.and.arrow.up") { showExport = true }
                     .disabled(model.frames.isEmpty || model.status != nil)
+                    .help("Export all frames")
             }
         }
         .sheet(isPresented: $showExport) { ExportSheet() }
@@ -82,6 +93,10 @@ struct DropZoneView: View {
                 .foregroundStyle(.secondary)
             Button("Choose Files…") { model.openPanel() }
                 .controlSize(.large)
+            if !model.sessions.isEmpty {
+                RecentSessionsView()
+                    .padding(.top, 18)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
@@ -90,6 +105,42 @@ struct DropZoneView: View {
                 .foregroundStyle(targeted ? Color.accentColor : Color.secondary.opacity(0.4))
                 .padding(24)
         }
+    }
+}
+
+struct RecentSessionsView: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Recent Sessions")
+                .font(.headline)
+            ForEach(model.sessions.prefix(6)) { session in
+                HStack {
+                    Button {
+                        model.open(session)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(session.name)
+                            Text("\(session.frames.count) frames · \(session.filmType.label) · \(session.updatedAt.formatted(date: .abbreviated, time: .shortened))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Button("Delete Session", systemImage: "trash") { model.deleteSession(session.id) }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                        .help("Forget this session. Your scan files are not touched.")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+            }
+        }
+        .frame(width: 420)
     }
 }
 
