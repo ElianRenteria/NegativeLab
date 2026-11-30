@@ -2,13 +2,52 @@ import CoreGraphics
 import Foundation
 
 public enum FilmType: String, CaseIterable, Codable, Sendable {
-    case colorNegative, bwNegative
+    case colorNegative, bwNegative, slide
 
     public var label: String {
         switch self {
         case .colorNegative: return "Color negative"
         case .bwNegative: return "B&W negative"
+        case .slide: return "Slide (positive)"
         }
+    }
+
+    /// Slides are already positive: no inversion, and dust shows dark instead of bright.
+    public var isPositive: Bool { self == .slide }
+}
+
+public enum DustStrength: String, CaseIterable, Codable, Sendable {
+    case off, low, medium, high
+
+    public var label: String { rawValue.capitalized }
+}
+
+/// Rendering character applied after the automatic conversion (film stock presets).
+public struct Look: Equatable, Codable, Sendable {
+    /// Multiplier on the default contrast curve.
+    public var contrast: Float = 1
+    /// 1 = unchanged, 0 = monochrome.
+    public var saturation: Float = 1
+    /// Black lift in display units, 0...0.2.
+    public var fade: Float = 0
+    /// Per-channel bias of dark tones, display units.
+    public var shadowTint: SIMD3<Float> = .zero
+    /// Per-channel bias of bright tones, display units.
+    public var highlightTint: SIMD3<Float> = .zero
+
+    public init() {}
+
+    public static let neutral = Look()
+
+    enum CodingKeys: String, CodingKey { case contrast, saturation, fade, shadowTint, highlightTint }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        contrast = try c.decodeIfPresent(Float.self, forKey: .contrast) ?? 1
+        saturation = try c.decodeIfPresent(Float.self, forKey: .saturation) ?? 1
+        fade = try c.decodeIfPresent(Float.self, forKey: .fade) ?? 0
+        shadowTint = try c.decodeIfPresent(SIMD3<Float>.self, forKey: .shadowTint) ?? .zero
+        highlightTint = try c.decodeIfPresent(SIMD3<Float>.self, forKey: .highlightTint) ?? .zero
     }
 }
 
@@ -61,11 +100,18 @@ public struct FrameSpec: Equatable, Sendable {
     public var filmType: FilmType
     public var analysis: FilmAnalysis
     public var adjustments: Adjustments
+    public var look: Look
+    public var dust: DustStrength
 
-    public init(geometry: FrameGeometry, filmType: FilmType, analysis: FilmAnalysis, adjustments: Adjustments) {
+    public init(
+        geometry: FrameGeometry, filmType: FilmType, analysis: FilmAnalysis, adjustments: Adjustments,
+        look: Look = .neutral, dust: DustStrength = .off
+    ) {
         self.geometry = geometry
         self.filmType = filmType
         self.analysis = analysis
         self.adjustments = adjustments
+        self.look = look
+        self.dust = dust
     }
 }

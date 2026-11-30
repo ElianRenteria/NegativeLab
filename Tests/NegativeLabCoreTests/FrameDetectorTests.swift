@@ -29,6 +29,15 @@ final class FrameDetectorTests: XCTestCase {
         XCTAssertEqual(d.frame.maxX, 0.9, accuracy: 0.012)
     }
 
+    func testDensePictureEdgeIsNotMistakenForHolder() {
+        // No rebate; the left part of the picture is very dense (5% of the brightest area).
+        let scan = TestSupport.scan(rebate: 0, image: { x, y in
+            x < 80 ? SIMD3(repeating: 0.04) : SIMD3(repeating: TestSupport.pattern(x, y) + 0.3)
+        })
+        let d = FrameDetector.detectFrame(in: scan, positive: true)
+        XCTAssertEqual(d.frame.minX, 20.0 / 300.0, accuracy: 0.012)
+    }
+
     func testBlackBufferFallsBack() {
         let d = FrameDetector.detectFrame(in: PixelBuffer(width: 100, height: 60, fill: .zero))
         XCTAssertFalse(d.confident)

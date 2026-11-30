@@ -29,18 +29,19 @@ public enum Pipeline {
         guard let proxy = Renderer.shared.rasterize(loaded) else { throw RawLoader.LoadError.unreadable(url) }
         let buffer = Renderer.shared.pixelBuffer(from: proxy)
 
-        let detection = FrameDetector.detectFrame(in: buffer)
+        let positive = filmType.isPositive
+        let detection = FrameDetector.detectFrame(in: buffer, positive: positive)
         var split: HalfSplit?
         var crops: [(Int?, CGRect)] = [(nil, detection.frame)]
         var needsReview = !detection.confident
         var base = detection.base
         if format == .half {
-            let s = FrameDetector.splitHalfFrame(in: buffer, frame: detection.frame)
+            let s = FrameDetector.splitHalfFrame(in: buffer, frame: detection.frame, positive: positive)
             let rects = FrameDetector.halfRects(frame: detection.frame, split: s)
             split = s
             crops = [(0, rects[0]), (1, rects[1])]
             needsReview = needsReview || !s.confident
-            if base == nil, s.confident {
+            if base == nil, s.confident, !positive {
                 base = FrameDetector.medianRGB(buffer, in: FrameDetector.gapBox(in: buffer, frame: detection.frame, split: s), excluding: nil)
             }
         }
@@ -64,14 +65,20 @@ public enum Pipeline {
     }
 
     /// Black/white densities for every frame; with roll consistency the color balance is shared.
-    public static func resolveAll(_ stats: [FrameStats], rollConsistency: Bool) -> [FilmAnalysis] {
-        let roll = rollConsistency ? FilmAnalyzer.rollBalance(stats) : nil
-        return stats.map { FilmAnalyzer.resolve($0, roll: roll) }
+    public static func resolveAll(
+        _ stats: [FrameStats], rollConsistency: Bool, filmType: FilmType = .colorNegative
+    ) -> [FilmAnalysis] {
+        let roll = rollConsistency ? FilmAnalyzer.rollBalance(stats, filmType: filmType) : nil
+        return stats.map { FilmAnalyzer.resolve($0, roll: roll, filmType: filmType) }
     }
 
     /// 8-bit sRGB rendering for on-screen previews.
-    public static func renderCGImage(linear: CIImage, spec: FrameSpec) -> CGImage? {
-        Renderer.shared.cgImage(NegativeConverter.positive(from: linear, spec: spec), format: .RGBA8, colorSpace: Renderer.sRGB)
+    /// - Parameter showDustMask: tint the pixels dust removal would replace instead of replacing them.
+    public static func renderCGImage(linear: CIImage, spec: FrameSpec, showDustMask: Bool = false) -> CGImage? {
+        Renderer.shared.cgImage(
+            NegativeConverter.positive(from: linear, spec: spec, showDustMask: showDustMask),
+            format: .RGBA8, colorSpace: Renderer.sRGB
+        )
     }
 
     /// Full-resolution conversion of one frame, written to `destination`.

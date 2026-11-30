@@ -35,8 +35,10 @@ public struct HalfSplit: Equatable, Sendable {
 }
 
 public enum FrameDetector {
-    /// A line is holder when its bright (90th percentile) pixels are below this fraction of the scan's bright level.
-    static let holderThreshold: Float = 0.08
+    /// A line is holder when its bright (90th percentile) pixels are below this fraction of the
+    /// scan's bright level. Kept low (density 1.5 below the brightest film) so dense picture
+    /// areas at the frame edge are not mistaken for holder.
+    static let holderThreshold: Float = 0.03
     /// A line is unexposed film when its median is at least this fraction of film base.
     static let rebateThreshold: Float = 0.85
     /// Rebate is never wider than this fraction of the dimension.
@@ -47,7 +49,9 @@ public enum FrameDetector {
     static let maxGap = 0.10
     public static let fallbackFrame = CGRect(x: 0.02, y: 0.02, width: 0.96, height: 0.96)
 
-    public static func detectFrame(in b: PixelBuffer) -> FrameDetection {
+    /// - Parameter positive: slide film; its unexposed border is black like the holder, so
+    ///   there is no bright rebate to trim or measure.
+    public static func detectFrame(in b: PixelBuffer, positive: Bool = false) -> FrameDetection {
         let fallback = FrameDetection(frame: fallbackFrame, confident: false)
         guard b.width >= 16, b.height >= 16 else { return fallback }
         let ref = percentile(b, b.full, 0.99)
@@ -59,6 +63,12 @@ public enum FrameDetector {
         let (ry0, ry1) = trimDark(profile(b, b.full, columns: false, q: 0.9), below: darkLimit)
         var box = PixelBox(x0: cx0, y0: ry0, x1: cx1, y1: ry1)
         guard box.width >= 8, box.height >= 8 else { return fallback }
+
+        if positive {
+            let rect = b.unitRect(for: box)
+            guard rect.width * rect.height >= minArea else { return fallback }
+            return FrameDetection(frame: rect.insetBy(dx: rect.width * edgeInset, dy: rect.height * edgeInset), confident: true)
+        }
 
         // 2. Trim the bright rebate.
         let brightLimit = rebateThreshold * percentile(b, box, 0.99)
@@ -106,7 +116,8 @@ public enum FrameDetector {
         return b.box(forUnit: rect)
     }
 
-    public static func splitHalfFrame(in b: PixelBuffer, frame: CGRect) -> HalfSplit {
+    /// - Parameter positive: slide film, where the gap between frames is dark instead of bright.
+    public static func splitHalfFrame(in b: PixelBuffer, frame: CGRect, positive: Bool = false) -> HalfSplit {
         let box = b.box(forUnit: frame)
         let horizontal = box.width >= box.height
         let center = horizontal ? frame.midX : frame.midY
@@ -115,13 +126,15 @@ public enum FrameDetector {
         let raw = profile(b, box, columns: horizontal, q: 0.5)
         let n = raw.count
         guard n >= 20 else { return fallback }
-        let smooth = boxBlur(raw, radius: max(1, n / 200))
+        let base = percentile(b, box, 0.99)
+        guard base > 0 else { return fallback }
+        // "Gap-ness": brightness for negatives, darkness for slides.
+        let smooth = boxBlur(raw, radius: max(1, n / 200)).map { positive ? base - $0 : $0 }
         let lo = Int(Double(n) * 0.35)
         let hi = Int(Double(n) * 0.65)
         guard let peakIndex = (lo..<hi).max(by: { smooth[$0] < smooth[$1] }) else { return fallback }
         let peak = smooth[peakIndex]
-        let base = percentile(b, box, 0.99)
-        guard base > 0, peak >= rebateThreshold * base else { return fallback }
+        guard peak >= rebateThreshold * base else { return fallback }
 
         var a = peakIndex
         var c = peakIndex

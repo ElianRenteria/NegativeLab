@@ -40,6 +40,10 @@ public enum FilmAnalyzer {
     public static let minRange: Float = 0.6
     /// Fraction of the frame ignored on each side when gathering statistics.
     public static let analysisInset: CGFloat = 0.05
+    /// How far a slide's white point is pulled toward neutral (0 = keep cast, 1 = fully neutral).
+    public static let slideBalance: Float = 0.5
+    /// Largest density range between a slide's white and black points.
+    public static let slideMaxRange: Float = 3.0
 
     public static func density(_ t: Float) -> Float {
         -log10(max(t, minTransmittance))
@@ -82,8 +86,18 @@ public enum FilmAnalyzer {
         return SIMD3(density(v.x), density(v.y), density(v.z))
     }
 
-    public static func rollBalance(_ stats: [FrameStats]) -> RollBalance? {
+    public static func rollBalance(_ stats: [FrameStats], filmType: FilmType = .colorNegative) -> RollBalance? {
         guard !stats.isEmpty else { return nil }
+        if filmType.isPositive {
+            // Slides: only the white balance (low density) is shared, pulled partway to neutral.
+            var base = SIMD3<Float>()
+            var lowOffset = SIMD3<Float>()
+            for c in 0..<3 {
+                base[c] = stats.map { $0.low[c] }.min()!
+                lowOffset[c] = median(stats.map { $0.low[c] - mean($0.low) }) * slideBalance
+            }
+            return RollBalance(base: base, lowOffset: lowOffset, highOffset: .zero)
+        }
         var base = SIMD3<Float>()
         var lowOffset = SIMD3<Float>()
         var highOffset = SIMD3<Float>()
@@ -104,7 +118,8 @@ public enum FilmAnalyzer {
     /// from the roll when given, else from the frame's measured film base, else from the
     /// frame's own percentiles. The levels are then placed so no channel clips beyond its
     /// percentiles.
-    public static func resolve(_ stats: FrameStats, roll: RollBalance?) -> FilmAnalysis {
+    public static func resolve(_ stats: FrameStats, roll: RollBalance?, filmType: FilmType = .colorNegative) -> FilmAnalysis {
+        if filmType.isPositive { return resolveSlide(stats, roll: roll) }
         var lowOffset = centered(stats.base ?? stats.low)
         var highOffset = centered(stats.high)
         var baseLevel = stats.base.map(mean)
@@ -123,6 +138,14 @@ public enum FilmAnalyzer {
             highLevel += deficit - down
         }
         return FilmAnalysis(dLow: SIMD3(repeating: lowLevel) + lowOffset, dHigh: SIMD3(repeating: highLevel) + highOffset)
+    }
+
+    /// Slides: `dLow` is the white point (per channel, cast partly removed), `dHigh` a neutral black.
+    static func resolveSlide(_ stats: FrameStats, roll: RollBalance?) -> FilmAnalysis {
+        let offset = roll?.lowOffset ?? centered(stats.low) * slideBalance
+        let whiteLevel = (stats.low - offset).min()
+        let blackLevel = min(max(stats.high.max(), whiteLevel + minRange), whiteLevel + slideMaxRange)
+        return FilmAnalysis(dLow: SIMD3(repeating: whiteLevel) + offset, dHigh: SIMD3(repeating: blackLevel))
     }
 
     static func centered(_ v: SIMD3<Float>) -> SIMD3<Float> { v - SIMD3(repeating: mean(v)) }

@@ -1,41 +1,62 @@
 import Foundation
 
-/// Maps negative transmittance (linear, per channel) to a linear positive value in 0...1.
+/// Maps scan transmittance (linear, per channel) to a linear positive value in 0...1.
 ///
-/// Steps: density → normalize between the analysis black/white densities (this removes the
+/// Negatives: density → normalize between the analysis black/white densities (this removes the
 /// film base color and per-channel contrast differences) → user offsets → scene-linear light
-/// → display contrast curve. The normalized value is proportional to scene log-exposure, so
-/// offsets act as exposure / white-balance gains.
+/// → display contrast curve → look. The normalized value is proportional to scene
+/// log-exposure, so offsets act as exposure / white-balance gains.
+///
+/// Slides: the transmittance already is the picture, so it is only scaled between the
+/// analysis black and white points before the display curve and look.
 public struct ToneMapper: Sendable {
     public static let baseContrast: Float = 1.15
-    /// Typical slope of film density against scene log-exposure.
+    /// Slides already carry their final contrast.
+    public static let slideContrast: Float = 1.0
+    /// Typical slope of negative film density against scene log-exposure.
     public static let filmGamma: Float = 0.6
-    /// Limits on the scene log10 range a frame is assumed to span.
+    /// Limits on the scene log10 range a negative frame is assumed to span.
     public static let sceneRangeLimits: ClosedRange<Float> = 1.0...3.0
-    /// Normalized units at full warmth/tint.
+    /// Normalized units at full warmth/tint (negatives).
     public static let colorScale: Float = 0.05
+    /// Stops at full warmth/tint (slides).
+    public static let slideColorStops: Float = 0.25
     public static let displayGamma: Float = 2.2
 
     public let analysis: FilmAnalysis
     public let adjustments: Adjustments
-    /// Scene log10 exposure range between the black and white points.
+    public let filmType: FilmType
+    public let look: Look
+    /// Scene log10 exposure range between the black and white points (negatives).
     public let sceneRange: Float
+    /// Negatives: normalized log units. Slides: stops.
     private let offsets: SIMD3<Float>
     private let k: Float
+    private let white: SIMD3<Float>
+    private let black: SIMD3<Float>
 
-    public init(analysis: FilmAnalysis, adjustments: Adjustments) {
+    public init(analysis: FilmAnalysis, adjustments: Adjustments, filmType: FilmType = .colorNegative, look: Look = .neutral) {
         self.analysis = analysis
         self.adjustments = adjustments
-        let w = adjustments.warmth * Self.colorScale
-        let t = adjustments.tint * Self.colorScale
+        self.filmType = filmType
+        self.look = look
+
         let span = analysis.dHigh - analysis.dLow
         let range = (span.x + span.y + span.z) / 3 / Self.filmGamma
         sceneRange = min(max(range, Self.sceneRangeLimits.lowerBound), Self.sceneRangeLimits.upperBound)
-        // One stop is log10(2) of scene exposure.
-        offsets = SIMD3(repeating: adjustments.exposure * 0.30103 / sceneRange)
-            + SIMD3(w, 0, -w)
-            + SIMD3(t / 2, -t, t / 2)
-        k = Self.baseContrast * pow(2, adjustments.contrast)
+
+        let w = adjustments.warmth
+        let t = adjustments.tint
+        let balance = SIMD3(w, 0, -w) + SIMD3(t / 2, -t, t / 2)
+        if filmType.isPositive {
+            offsets = SIMD3(repeating: adjustments.exposure) + balance * Self.slideColorStops
+        } else {
+            // One stop is log10(2) of scene exposure.
+            offsets = SIMD3(repeating: adjustments.exposure * 0.30103 / sceneRange) + balance * Self.colorScale
+        }
+        k = (filmType.isPositive ? Self.slideContrast : Self.baseContrast) * look.contrast * pow(2, adjustments.contrast)
+        white = SIMD3(pow(10, -analysis.dLow.x), pow(10, -analysis.dLow.y), pow(10, -analysis.dLow.z))
+        black = SIMD3(pow(10, -analysis.dHigh.x), pow(10, -analysis.dHigh.y), pow(10, -analysis.dHigh.z))
     }
 
     /// Symmetric S-curve on 0...1; k > 1 adds contrast, k = 1 is identity.
@@ -52,12 +73,27 @@ public struct ToneMapper: Sendable {
         return (pow(10, -(1 - c) * range) - floor) / (1 - floor)
     }
 
+    /// Applies a look to a display-encoded value. Tints peak in the lower / upper third of
+    /// the tonal range and leave pure black and white untouched; fade lifts black.
+    public static func applyLook(_ v: Float, look: Look, channel c: Int) -> Float {
+        let shadowWeight = 6.75 * v * (1 - v) * (1 - v)
+        let highlightWeight = 6.75 * v * v * (1 - v)
+        let tinted = v + look.shadowTint[c] * shadowWeight + look.highlightTint[c] * highlightWeight
+        return min(max(look.fade + (1 - look.fade) * tinted, 0), 1)
+    }
+
     public func value(_ t: Float, channel c: Int) -> Float {
-        let d = FilmAnalyzer.density(t)
-        let range = max(analysis.dHigh[c] - analysis.dLow[c], 1e-4)
-        let n = (d - analysis.dLow[c]) / range + offsets[c]
-        let display = pow(Self.sceneLinear(n, range: sceneRange), 1 / Self.displayGamma)
-        return pow(Self.sCurve(display, k: k), Self.displayGamma)
+        let linear: Float
+        if filmType.isPositive {
+            let scaled = (t * pow(2, offsets[c]) - black[c]) / max(white[c] - black[c], 1e-6)
+            linear = min(max(scaled, 0), 1)
+        } else {
+            let d = FilmAnalyzer.density(t)
+            let range = max(analysis.dHigh[c] - analysis.dLow[c], 1e-4)
+            linear = Self.sceneLinear((d - analysis.dLow[c]) / range + offsets[c], range: sceneRange)
+        }
+        let display = Self.sCurve(pow(linear, 1 / Self.displayGamma), k: k)
+        return pow(Self.applyLook(display, look: look, channel: c), Self.displayGamma)
     }
 
     /// RGB float triplets sampling `value` over input 0...1, for `CIColorCurves`.
