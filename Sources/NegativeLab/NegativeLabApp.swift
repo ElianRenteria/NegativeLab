@@ -20,7 +20,7 @@ struct NegativeLabApp: App {
         Window("NegativeLab", id: "main") {
             ContentView()
                 .environmentObject(delegate.model)
-                .frame(minWidth: 960, minHeight: 620)
+                .frame(minWidth: 1080, minHeight: 680)
         }
         .commands {
             CommandGroup(replacing: .newItem) {

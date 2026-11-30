@@ -266,6 +266,10 @@ final class AppModel: ObservableObject {
         status = "Rendering previews"
         await updateAnalyses()
         status = nil
+        // UI checks: `open -a NegativeLab scans --env NEGATIVELAB_OPEN_EDITOR=1` lands in the editor.
+        if ProcessInfo.processInfo.environment["NEGATIVELAB_OPEN_EDITOR"] != nil, selection == nil {
+            selection = frames.first?.id
+        }
     }
 
     private func apply(_ id: UUID, _ result: Result<SourceAnalysis, Error>) {

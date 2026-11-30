@@ -11,7 +11,7 @@ struct ExportSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Export \(model.frames.count) \(model.frames.count == 1 ? "image" : "images")")
-                .font(.title3.bold())
+                .font(.title3.weight(.semibold))
             Picker("Format", selection: $format) {
                 ForEach(ExportFormat.allCases, id: \.self) { Text($0.label).tag($0) }
             }
@@ -36,8 +36,10 @@ struct ExportSheet: View {
                     .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(20)
-        .frame(width: 400)
+        .padding(22)
+        .frame(width: 420)
+        .tint(Theme.accent)
+        .preferredColorScheme(.dark)
     }
 
     private func chooseFolder() {
