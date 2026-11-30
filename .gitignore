@@ -6,3 +6,4 @@ DerivedData/
 samples/
 *.xcuserstate
 xcuserdata/
+dist/

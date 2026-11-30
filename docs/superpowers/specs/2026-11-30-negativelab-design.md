@@ -45,7 +45,7 @@ Per source file, in linear float:
 
 **Slide mode** — steps 4–6 are replaced: no film base division and no inversion. The linear image gets a per-channel white/black point from histogram percentiles (0.1% / 99.9%), with the channel white points pulled only partway toward neutral (50%) so the slide's own color rendering is kept while light-source cast is reduced. Step 7 applies unchanged, with a gentler default curve since slides already carry print contrast.
 
-**Roll consistency** (default on): film base and per-channel range are computed from statistics pooled across all frames in the batch, so frames from one roll match. When off, each frame is analyzed independently.
+**Roll consistency** (default on): the color balance (per-channel offsets of the black and white points, taken as the median across all frames in the batch) is shared, so frames from one roll match and a frame dominated by one color is not mis-balanced. Each frame still sets its own overall exposure range. When off, each frame is analyzed independently.
 
 ## Dust removal
 
