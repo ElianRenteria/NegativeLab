@@ -1,23 +1,19 @@
 import NegativeLabCore
 import SwiftUI
 
-/// Everything that changes what the editor preview looks like.
-private struct PreviewKey: Equatable {
-    var id: FilmFrame.ID
-    var geometry: FrameGeometry
-    var adjustments: Adjustments
-    var analysis: FilmAnalysis?
-    var filmType: FilmType
-    var hiResVersion: Int
-    var presetID: String
-    var dust: DustStrength
-    var showDustMask: Bool
-}
-
 struct EditorView: View {
     @EnvironmentObject var model: AppModel
     let frameID: FilmFrame.ID
-    @State private var preview: CGImage?
+    @State private var tool: CanvasTool = .view
+    @State private var compare: CompareMode = .edited
+    @State private var zoom: CGFloat = 1
+    @State private var center = CGPoint(x: 0.5, y: 0.5)
+    @State private var zoomAt100: CGFloat = 1
+
+    private struct LoadKey: Equatable {
+        var sourceID: UUID
+        var full: Bool
+    }
 
     var body: some View {
         if let frame = model.frame(frameID) {
@@ -25,41 +21,40 @@ struct EditorView: View {
                 VStack(spacing: 0) {
                     header(frame)
                     Rectangle().fill(Theme.hairline).frame(height: 1)
-                    ZStack {
-                        Theme.canvas
-                        if let image = preview ?? frame.thumbnail {
-                            Image(decorative: image, scale: 1)
-                                .resizable()
-                                .interpolation(.high)
-                                .scaledToFit()
-                                .shadow(color: .black.opacity(0.5), radius: 14, y: 4)
-                                .padding(24)
-                        } else {
-                            ProgressView()
-                        }
-                    }
+                    CanvasView(frame: frame, compare: compare, tool: $tool, zoom: $zoom, center: $center, zoomAt100: $zoomAt100)
+                        .opacity(frame.rejected ? 0.45 : 1)
+                    Rectangle().fill(Theme.hairline).frame(height: 1)
+                    viewBar
                     Rectangle().fill(Theme.hairline).frame(height: 1)
                     Filmstrip(frameID: frameID)
                 }
                 Rectangle().fill(Theme.hairline).frame(width: 1)
-                Inspector(frame: frame)
+                Inspector(frame: frame, tool: $tool)
                     .frame(width: 280)
                     .background(Theme.panel)
             }
-            .task(id: frame.sourceID) {
-                await model.loadHiRes(for: frameID)
+            // Full resolution is only loaded once the user zooms in.
+            .task(id: LoadKey(sourceID: frame.sourceID, full: zoom > 1.01)) {
+                await model.loadHiRes(for: frameID, full: zoom > 1.01)
             }
-            .task(id: PreviewKey(
-                id: frame.id, geometry: frame.geometry, adjustments: frame.adjustments,
-                analysis: frame.analysis, filmType: model.filmType, hiResVersion: model.hiResVersion,
-                presetID: frame.presetID ?? model.presetID, dust: model.effectiveDust(frame),
-                showDustMask: model.showDustMask
-            )) {
-                if let image = await model.editorImage(for: frameID), !Task.isCancelled {
-                    preview = image
+            .onChange(of: frameID) {
+                tool = .view
+                compare = .edited
+                zoom = 1
+                center = CGPoint(x: 0.5, y: 0.5)
+            }
+            .onDisappear { model.releaseHiRes() }
+            .onAppear {
+                // UI checks: NEGATIVELAB_EDITOR_STATE=crop|zoom|pick opens the editor in that state.
+                switch ProcessInfo.processInfo.environment["NEGATIVELAB_EDITOR_STATE"] {
+                case "crop": tool = .crop
+                case "pick": tool = .pickNeutral
+                case "zoom":
+                    zoom = 4
+                    center = CGPoint(x: 0.6, y: 0.45)
+                default: break
                 }
             }
-            .onChange(of: frameID) { preview = nil }
         }
     }
 
@@ -67,9 +62,18 @@ struct EditorView: View {
         let position = (model.frames.firstIndex { $0.id == frame.id } ?? 0) + 1
         return ZStack {
             VStack(spacing: 1) {
-                Text(model.name(for: frame))
-                    .font(.callout.weight(.semibold))
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(model.name(for: frame))
+                        .font(.callout.weight(.semibold))
+                        .lineLimit(1)
+                    if frame.rejected {
+                        Text("REJECTED")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(.red.opacity(0.8), in: Capsule())
+                    }
+                }
                 Text("\(position) of \(model.frames.count)")
                     .font(.caption2)
                     .monospacedDigit()
@@ -100,6 +104,56 @@ struct EditorView: View {
         .tint(Theme.neutralTint)
         .padding(.horizontal, 12)
         .frame(height: 44)
+        .background(Theme.panel)
+    }
+
+    /// Compare switch on the left, zoom controls on the right.
+    private var viewBar: some View {
+        let cropping = tool == .crop
+        let percent = Int((zoom / zoomAt100 * 100).rounded())
+        return HStack(spacing: 10) {
+            Picker("Show", selection: $compare) {
+                ForEach(CompareMode.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            .disabled(cropping)
+            .help("Edited: with your changes. Auto: the automatic result. Scan: the unconverted scan. Press \\ to flip between Edited and Auto.")
+            Button("Toggle Before/After") { compare = compare == .edited ? .auto : .edited }
+                .keyboardShortcut("\\", modifiers: [])
+                .hidden()
+                .frame(width: 0, height: 0)
+
+            Spacer()
+
+            Button("Zoom Out", systemImage: "minus.magnifyingglass") { zoom = max(1, zoom / 1.5) }
+                .disabled(cropping || zoom <= 1.001)
+            Menu {
+                Button("Fit") { zoom = 1 }
+                Button("100%") { zoom = max(1, zoomAt100) }
+                Button("200%") { zoom = max(1, zoomAt100 * 2) }
+            } label: {
+                Text(zoom <= 1.001 ? "Fit" : "\(percent)%")
+                    .monospacedDigit()
+                    .frame(width: 44)
+            }
+            .menuStyle(.button)
+            .fixedSize()
+            .disabled(cropping)
+            .help("Zoom. Pinch, double-click, or hold ⌘ and scroll.")
+            Button("Zoom In", systemImage: "plus.magnifyingglass") { zoom = min(max(1, zoomAt100 * 2), zoom * 1.5) }
+                .disabled(cropping || zoom >= zoomAt100 * 2 - 0.001)
+            Button("Toggle Zoom") { zoom = zoom > 1.01 ? 1 : max(1, zoomAt100) }
+                .keyboardShortcut("z", modifiers: [])
+                .hidden()
+                .frame(width: 0, height: 0)
+        }
+        .labelStyle(.iconOnly)
+        .controlSize(.small)
+        .tint(Theme.neutralTint)
+        .padding(.horizontal, 12)
+        .frame(height: 36)
         .background(Theme.panel)
     }
 }
@@ -175,11 +229,12 @@ private struct AdjustSlider: View {
 private struct Inspector: View {
     @EnvironmentObject var model: AppModel
     let frame: FilmFrame
+    @Binding var tool: CanvasTool
 
     private func adjustment(_ keyPath: WritableKeyPath<Adjustments, Float>) -> Binding<Float> {
         Binding(
             get: { frame.adjustments[keyPath: keyPath] },
-            set: { value in model.update(frame.id) { $0.adjustments[keyPath: keyPath] = value } }
+            set: { value in model.update(frame.id, coalesce: "tone") { $0.adjustments[keyPath: keyPath] = value } }
         )
     }
 
@@ -191,9 +246,19 @@ private struct Inspector: View {
                     AdjustSlider(label: "Contrast", value: adjustment(\.contrast), range: -1...1)
                     AdjustSlider(label: "Warmth", value: adjustment(\.warmth), range: -1...1)
                     AdjustSlider(label: "Tint", value: adjustment(\.tint), range: -1...1)
-                    Button("Reset Tone & Color") { model.update(frame.id) { $0.adjustments = Adjustments() } }
-                        .controlSize(.small)
-                        .disabled(frame.adjustments == Adjustments())
+                    HStack {
+                        Button {
+                            tool = tool == .pickNeutral ? .view : .pickNeutral
+                        } label: {
+                            Label(tool == .pickNeutral ? "Cancel" : "Pick Neutral", systemImage: "eyedropper")
+                        }
+                        .disabled(model.filmType == .bwNegative)
+                        .help("Click something in the picture that should be gray or white to remove a color cast")
+                        Spacer()
+                        Button("Reset") { model.update(frame.id) { $0.adjustments = Adjustments() } }
+                            .disabled(frame.adjustments == Adjustments())
+                    }
+                    .controlSize(.small)
                 }
 
                 Panel(title: "Look & Dust") {
@@ -238,6 +303,13 @@ private struct Inspector: View {
                 }
 
                 Panel(title: "Crop") {
+                    Button {
+                        tool = tool == .crop ? .view : .crop
+                    } label: {
+                        Label(tool == .crop ? "Done" : "Adjust on Image", systemImage: "crop")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .help("Show the whole scan and drag the crop box" + (frame.halfIndex == nil ? "" : " or the split line"))
                     ForEach(CropEdge.allCases) { edge in
                         HStack {
                             Text(edge.rawValue)
@@ -276,6 +348,15 @@ private struct Inspector: View {
                             .foregroundStyle(.tertiary)
                     }
                 }
+
+                Button {
+                    model.toggleRejected(frame.id)
+                } label: {
+                    Label(frame.rejected ? "Restore Frame" : "Reject Frame", systemImage: frame.rejected ? "arrow.uturn.backward" : "xmark.bin")
+                        .frame(maxWidth: .infinity)
+                }
+                .keyboardShortcut("x", modifiers: [])
+                .help("Rejected frames stay in the batch but are skipped on export (X)")
 
                 Button {
                     model.applyAdjustmentsToAll(from: frame.id)

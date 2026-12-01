@@ -8,6 +8,8 @@ struct ScanSource: Identifiable {
     let id = UUID()
     let url: URL
     var proxy: CIImage?
+    /// Full pixel size of the scan.
+    var nativeSize = CGSize(width: 3, height: 2)
     var frameRect = CGRect(x: 0, y: 0, width: 1, height: 1)
     var split: HalfSplit?
     var error: String?
@@ -27,6 +29,30 @@ struct FilmFrame: Identifiable {
     var analysis: FilmAnalysis?
     var thumbnail: CGImage?
     var needsReview = false
+    /// Rejected frames stay in the batch but are not exported.
+    var rejected = false
+}
+
+/// What the editor shows for a frame.
+enum CompareMode: String, CaseIterable, Identifiable {
+    case edited = "Edited", auto = "Auto", negative = "Scan"
+    var id: String { rawValue }
+}
+
+/// The user-editable state of one frame, for undo.
+private struct FrameEdit {
+    var geometry: FrameGeometry
+    var adjustments: Adjustments
+    var presetID: String?
+    var dust: DustStrength?
+    var stats: FrameStats?
+    var needsReview: Bool
+    var rejected: Bool
+}
+
+private struct EditSnapshot {
+    var frames: [FilmFrame.ID: FrameEdit]
+    var splits: [UUID: HalfSplit?]
 }
 
 enum CropEdge: String, CaseIterable, Identifiable {
@@ -73,7 +99,14 @@ final class AppModel: ObservableObject {
     /// Bumped when the editor's high-resolution proxy changes.
     @Published private(set) var hiResVersion = 0
 
-    private var hiRes: (sourceID: UUID, image: CIImage)?
+    @Published private(set) var canUndo = false
+    @Published private(set) var canRedo = false
+
+    private var hiRes: (sourceID: UUID, image: CIImage, full: Bool)?
+    private var undoStack: [EditSnapshot] = []
+    private var redoStack: [EditSnapshot] = []
+    private var lastUndoKey: String?
+    private var lastUndoTime = Date.distantPast
 
     private let store = SessionStore()
     private var sessionID: UUID?
@@ -82,6 +115,16 @@ final class AppModel: ObservableObject {
     private var autosave: AnyCancellable?
 
     init() {
+        // Start with the batch settings used last time.
+        let defaults = UserDefaults.standard
+        if let v = defaults.string(forKey: "batch.filmType").flatMap(FilmType.init(rawValue:)) { filmType = v }
+        if let v = defaults.string(forKey: "batch.format").flatMap(FrameFormat.init(rawValue:)) { format = v }
+        if let v = defaults.string(forKey: "batch.dust").flatMap(DustStrength.init(rawValue:)) { dust = v }
+        if let v = defaults.string(forKey: "batch.preset"),
+           FilmPresets.presets(for: filmType).contains(where: { $0.id == v }) { presetID = v }
+        if defaults.object(forKey: "batch.rollConsistency") != nil {
+            rollConsistency = defaults.bool(forKey: "batch.rollConsistency")
+        }
         sessions = store.list()
         // Save shortly after any change settles.
         autosave = objectWillChange
@@ -89,6 +132,15 @@ final class AppModel: ObservableObject {
             .sink { [weak self] _ in
                 MainActor.assumeIsolated { self?.saveSession() }
             }
+    }
+
+    private func rememberBatchSettings() {
+        let defaults = UserDefaults.standard
+        defaults.set(filmType.rawValue, forKey: "batch.filmType")
+        defaults.set(format.rawValue, forKey: "batch.format")
+        defaults.set(dust.rawValue, forKey: "batch.dust")
+        defaults.set(presetID, forKey: "batch.preset")
+        defaults.set(rollConsistency, forKey: "batch.rollConsistency")
     }
 
     static let cropStep: CGFloat = 0.005
@@ -180,6 +232,7 @@ final class AppModel: ObservableObject {
         showDustMask = false
         sessionID = nil
         lastSaved = nil
+        clearUndo()
     }
 
     // MARK: - Batch settings
@@ -188,30 +241,35 @@ final class AppModel: ObservableObject {
         guard value != filmType else { return }
         filmType = value
         presetID = FilmPresets.neutralID // looks are specific to a film type
+        rememberBatchSettings()
         reanalyzeAll()
     }
 
     func setFormat(_ value: FrameFormat) {
         guard value != format else { return }
         format = value
+        rememberBatchSettings()
         reanalyzeAll()
     }
 
     func setRollConsistency(_ value: Bool) {
         guard value != rollConsistency else { return }
         rollConsistency = value
+        rememberBatchSettings()
         Task { await updateAnalyses() }
     }
 
     func setPreset(_ id: String) {
         guard id != presetID else { return }
         presetID = id
+        rememberBatchSettings()
         rerenderAll()
     }
 
     func setDust(_ value: DustStrength) {
         guard value != dust else { return }
         dust = value
+        rememberBatchSettings()
         rerenderAll()
     }
 
@@ -222,6 +280,7 @@ final class AppModel: ObservableObject {
 
     private func reanalyzeAll() {
         selection = nil
+        clearUndo() // frames are rebuilt, so earlier edits no longer apply
         let ids = sources.map(\.id)
         Task { await analyze(sourceIDs: ids) }
     }
@@ -278,6 +337,7 @@ final class AppModel: ObservableObject {
         switch result {
         case .success(let analysis):
             sources[si].proxy = analysis.proxy
+            sources[si].nativeSize = analysis.nativeSize
             sources[si].frameRect = analysis.frameRect
             sources[si].split = analysis.split
             sources[si].error = nil
@@ -325,15 +385,117 @@ final class AppModel: ObservableObject {
     // MARK: - Editing
 
     /// Applies a change that does not affect statistics (adjustments, rotation, flips).
-    func update(_ id: FilmFrame.ID, _ change: (inout FilmFrame) -> Void) {
+    /// - Parameter coalesce: changes with the same name in quick succession (a slider drag)
+    ///   undo as one step.
+    func update(_ id: FilmFrame.ID, coalesce: String? = nil, _ change: (inout FilmFrame) -> Void) {
         guard let i = index(id) else { return }
+        recordUndo(coalesce.map { "\(id)-\($0)" })
         change(&frames[i])
         Task { await renderThumbnail(id) }
+    }
+
+    func toggleRejected(_ id: FilmFrame.ID) {
+        update(id) { $0.rejected.toggle() }
+    }
+
+    /// Sets warmth and tint so the clicked point (unit, in the frame as displayed) renders gray.
+    func pickNeutral(_ id: FilmFrame.ID, at point: CGPoint) {
+        guard filmType != .bwNegative, let f = frame(id), let analysis = f.analysis,
+              let src = source(f.sourceID) else { return }
+        let cached: CIImage? = hiRes?.sourceID == src.id ? hiRes?.image : nil
+        guard let linear = cached ?? src.proxy else { return }
+        let sample = Pipeline.sample(
+            linear: linear, sourceUnit: NegativeConverter.sourcePoint(forOutput: point, geometry: f.geometry)
+        )
+        var base = f.adjustments
+        base.warmth = 0
+        base.tint = 0
+        let balance = ToneMapper(analysis: analysis, adjustments: base, filmType: filmType).neutralBalance(for: sample)
+        guard balance.warmth.isFinite, balance.tint.isFinite else { return }
+        update(id) {
+            $0.adjustments.warmth = min(max(balance.warmth, -4), 4)
+            $0.adjustments.tint = min(max(balance.tint, -4), 4)
+        }
+    }
+
+    // MARK: - Undo
+
+    private func snapshot() -> EditSnapshot {
+        EditSnapshot(
+            frames: Dictionary(uniqueKeysWithValues: frames.map {
+                ($0.id, FrameEdit(geometry: $0.geometry, adjustments: $0.adjustments, presetID: $0.presetID,
+                                  dust: $0.dust, stats: $0.stats, needsReview: $0.needsReview, rejected: $0.rejected))
+            }),
+            splits: Dictionary(uniqueKeysWithValues: sources.map { ($0.id, $0.split) })
+        )
+    }
+
+    /// Call before changing frames. A non-nil key repeated within a moment is not recorded again.
+    private func recordUndo(_ key: String?) {
+        let now = Date()
+        if let key, key == lastUndoKey, now.timeIntervalSince(lastUndoTime) < 0.8 {
+            lastUndoTime = now
+            return
+        }
+        undoStack.append(snapshot())
+        if undoStack.count > 100 { undoStack.removeFirst() }
+        redoStack = []
+        lastUndoKey = key
+        lastUndoTime = now
+        refreshUndoState()
+    }
+
+    private func refreshUndoState() {
+        canUndo = !undoStack.isEmpty
+        canRedo = !redoStack.isEmpty
+    }
+
+    private func clearUndo() {
+        undoStack = []
+        redoStack = []
+        lastUndoKey = nil
+        refreshUndoState()
+    }
+
+    func undo() {
+        guard let previous = undoStack.popLast() else { return }
+        redoStack.append(snapshot())
+        restore(previous)
+    }
+
+    func redo() {
+        guard let next = redoStack.popLast() else { return }
+        undoStack.append(snapshot())
+        restore(next)
+    }
+
+    private func restore(_ state: EditSnapshot) {
+        lastUndoKey = nil
+        for i in frames.indices {
+            guard let e = state.frames[frames[i].id] else { continue }
+            frames[i].geometry = e.geometry
+            frames[i].adjustments = e.adjustments
+            frames[i].presetID = e.presetID
+            frames[i].dust = e.dust
+            frames[i].stats = e.stats
+            frames[i].needsReview = e.needsReview
+            frames[i].rejected = e.rejected
+        }
+        for i in sources.indices {
+            if let split = state.splits[sources[i].id] { sources[i].split = split }
+        }
+        refreshUndoState()
+        let ids = frames.map(\.id)
+        Task {
+            await updateAnalyses()
+            for id in ids { await renderThumbnail(id) }
+        }
     }
 
     /// Copies tone, color, look and dust settings (never crop or split) to every frame.
     func applyAdjustmentsToAll(from id: FilmFrame.ID) {
         guard let source = frame(id) else { return }
+        recordUndo(nil)
         for i in frames.indices {
             frames[i].adjustments = source.adjustments
             frames[i].presetID = source.presetID
@@ -348,6 +510,14 @@ final class AppModel: ObservableObject {
         frames[i].geometry.crop = crop
         frames[i].stats = Pipeline.stats(proxy: proxy, crop: crop, filmType: filmType, baseDensity: frames[i].stats?.base)
         frames[i].needsReview = false
+    }
+
+    /// Sets a frame's crop (unit rect in the scan), clamped to the scan and a minimum size.
+    func setCropRect(_ id: FilmFrame.ID, _ rect: CGRect) {
+        let bounded = rect.standardized.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        guard bounded.width >= Self.minCrop, bounded.height >= Self.minCrop else { return }
+        recordUndo(nil)
+        setCrop(id, bounded)
     }
 
     private func setCrop(_ id: FilmFrame.ID, _ crop: CGRect) {
@@ -375,12 +545,14 @@ final class AppModel: ObservableObject {
         maxX = min(1, maxX)
         maxY = min(1, maxY)
         guard maxX - minX >= Self.minCrop, maxY - minY >= Self.minCrop else { return }
+        recordUndo("\(id)-crop-\(edge.rawValue)")
         setCrop(id, CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY))
     }
 
     /// Moves the half-frame split of a scan and re-crops both halves.
     func setSplit(sourceID: UUID, position: CGFloat) {
         guard let si = sources.firstIndex(where: { $0.id == sourceID }), var split = sources[si].split else { return }
+        recordUndo("\(sourceID)-split")
         split.position = position
         split.confident = true
         sources[si].split = split
@@ -399,22 +571,46 @@ final class AppModel: ObservableObject {
 
     // MARK: - Editor preview
 
-    func loadHiRes(for id: FilmFrame.ID) async {
-        guard let f = frame(id), let src = source(f.sourceID), hiRes?.sourceID != src.id else { return }
+    /// Pixel size of a frame's full-resolution output.
+    func outputPixelSize(_ frame: FilmFrame) -> CGSize {
+        let native = source(frame.sourceID)?.nativeSize ?? CGSize(width: 3, height: 2)
+        let size = CGSize(width: native.width * frame.geometry.crop.width, height: native.height * frame.geometry.crop.height)
+        return frame.geometry.quarterTurns % 2 == 0 ? size : CGSize(width: size.height, height: size.width)
+    }
+
+    /// Loads a larger copy of the frame's scan for the editor.
+    /// - Parameter full: full resolution (for zooming in) instead of a 2560 px proxy.
+    func loadHiRes(for id: FilmFrame.ID, full: Bool = false) async {
+        guard let f = frame(id), let src = source(f.sourceID) else { return }
+        if let hiRes, hiRes.sourceID == src.id, hiRes.full || !full { return }
         let url = src.url
         let sourceID = src.id
         let image = await Task.detached { () -> CIImage? in
-            guard let loaded = try? RawLoader.load(url: url, maxLongEdge: 2560) else { return nil }
+            guard let loaded = try? RawLoader.load(url: url, maxLongEdge: full ? nil : 2560) else { return nil }
             return Renderer.shared.rasterize(loaded)
         }.value
-        if let image {
-            hiRes = (sourceID, image)
+        // Keep it only if a better copy did not arrive meanwhile.
+        if let image, !(hiRes?.sourceID == sourceID && hiRes?.full == true) {
+            hiRes = (sourceID, image, full)
             hiResVersion += 1
         }
     }
 
-    func editorImage(for id: FilmFrame.ID) async -> CGImage? {
-        guard let f = frame(id), let spec = spec(for: f), let src = source(f.sourceID) else { return nil }
+    /// Frees the editor's large image when the editor closes.
+    func releaseHiRes() {
+        hiRes = nil
+    }
+
+    /// Renders what the editor shows.
+    /// - Parameters:
+    ///   - compare: the edited result, the automatic result without this frame's edits, or the raw scan.
+    ///   - wholeScan: show the entire scan, unrotated, for adjusting the crop.
+    ///   - viewport: visible part of the image (unit rect, top-left origin).
+    ///   - maxPixels: size of the view in screen pixels.
+    func editorImage(
+        for id: FilmFrame.ID, compare: CompareMode, wholeScan: Bool, viewport: CGRect, maxPixels: CGSize
+    ) async -> CGImage? {
+        guard let f = frame(id), var spec = spec(for: f), let src = source(f.sourceID) else { return nil }
         let linear: CIImage
         if let hiRes, hiRes.sourceID == src.id {
             linear = hiRes.image
@@ -423,8 +619,24 @@ final class AppModel: ObservableObject {
         } else {
             return nil
         }
-        let showMask = showDustMask
-        return await Task.detached { Pipeline.renderCGImage(linear: linear, spec: spec, showDustMask: showMask) }.value
+        var showMask = showDustMask
+        if wholeScan {
+            spec.geometry = FrameGeometry(crop: CGRect(x: 0, y: 0, width: 1, height: 1))
+            spec.dust = .off
+        }
+        if compare == .auto {
+            spec.adjustments = Adjustments()
+            spec.look = FilmPresets.look(id: presetID, film: filmType)
+            spec.dust = .off
+            showMask = false
+        }
+        let geometry = spec.geometry
+        let finalSpec = spec
+        return await Task.detached {
+            compare == .negative
+                ? Pipeline.renderSourceCGImage(linear: linear, geometry: geometry, viewport: viewport, maxPixels: maxPixels)
+                : Pipeline.renderCGImage(linear: linear, spec: finalSpec, showDustMask: showMask, viewport: viewport, maxPixels: maxPixels)
+        }.value
     }
 
     // MARK: - Sessions
@@ -438,7 +650,8 @@ final class AppModel: ObservableObject {
             frames: frames.compactMap { f in
                 source(f.sourceID).map {
                     SessionFrame(sourcePath: $0.url.path, halfIndex: f.halfIndex, geometry: f.geometry,
-                                 adjustments: f.adjustments, presetID: f.presetID, dust: f.dust)
+                                 adjustments: f.adjustments, presetID: f.presetID, dust: f.dust,
+                                 rejected: f.rejected ? true : nil)
                 }
             }
         )
@@ -459,6 +672,7 @@ final class AppModel: ObservableObject {
         rollConsistency = session.rollConsistency
         presetID = session.presetID
         dust = session.dust
+        rememberBatchSettings()
         sources = session.sources.map { ScanSource(url: URL(fileURLWithPath: $0.path)) }
         let ids = sources.map(\.id)
         Task {
@@ -488,6 +702,7 @@ final class AppModel: ObservableObject {
             frames[i].adjustments = saved.adjustments
             frames[i].presetID = saved.presetID
             frames[i].dust = saved.dust
+            frames[i].rejected = saved.rejected ?? false
         }
     }
 
@@ -512,7 +727,7 @@ final class AppModel: ObservableObject {
         exportErrors = []
         var reserved = Set<URL>()
         var jobs: [(URL, FrameSpec, URL)] = []
-        for f in frames {
+        for f in frames where !f.rejected {
             guard let spec = spec(for: f), let src = source(f.sourceID) else { continue }
             let destination = Exporter.uniqueURL(
                 directory: directory, baseName: name(for: f), ext: options.format.fileExtension, reserved: reserved

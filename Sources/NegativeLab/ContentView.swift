@@ -64,8 +64,8 @@ struct ContentView: View {
                         .labelStyle(.titleAndIcon)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(model.frames.isEmpty || model.status != nil)
-                .help("Export every frame at full resolution")
+                .disabled(!model.frames.contains { !$0.rejected } || model.status != nil)
+                .help("Export every frame that is not rejected, at full resolution")
             }
         }
         .sheet(isPresented: $showExport) { ExportSheet() }
@@ -288,6 +288,10 @@ struct GridView: View {
                 ForEach(model.frames) { frame in
                     FrameCell(frame: frame, name: model.name(for: frame), height: thumbnailSize * 0.72)
                         .onTapGesture { model.selection = frame.id }
+                        .contextMenu {
+                            Button("Open") { model.selection = frame.id }
+                            Button(frame.rejected ? "Restore Frame" : "Reject Frame") { model.toggleRejected(frame.id) }
+                        }
                 }
                 ForEach(model.sources.filter { $0.error != nil }) { source in
                     ErrorCell(name: source.url.lastPathComponent, message: source.error ?? "", height: thumbnailSize * 0.72)
@@ -315,12 +319,21 @@ struct FrameCell: View {
                         .scaledToFit()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .padding(6)
+                        .opacity(frame.rejected ? 0.3 : 1)
                 } else {
                     ProgressView()
                         .controlSize(.small)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                if frame.needsReview {
+                if frame.rejected {
+                    Label("Rejected", systemImage: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(.red.opacity(0.85), in: Capsule())
+                        .padding(8)
+                        .help("Skipped on export. Right-click to restore.")
+                } else if frame.needsReview {
                     Label("Check crop", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 7)
@@ -405,8 +418,10 @@ struct StatusBar: View {
     private var summary: String {
         let count = model.frames.count
         var parts = ["\(count) \(count == 1 ? "frame" : "frames")"]
-        let review = model.frames.filter(\.needsReview).count
+        let review = model.frames.filter { $0.needsReview && !$0.rejected }.count
         if review > 0 { parts.append("\(review) to check") }
+        let rejected = model.frames.filter(\.rejected).count
+        if rejected > 0 { parts.append("\(rejected) rejected") }
         let failed = model.sources.filter { $0.error != nil }.count
         if failed > 0 { parts.append("\(failed) unreadable") }
         return parts.joined(separator: "  ·  ")
