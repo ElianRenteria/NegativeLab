@@ -60,15 +60,19 @@ struct CanvasLayout: Equatable {
     }
 }
 
-/// Forwards scroll-wheel events to whatever handler the canvas currently has.
+/// Forwards trackpad and scroll-wheel events (scroll, pinch, two-finger double-tap) to
+/// whatever handler the canvas currently has. AppKit events are used directly because
+/// they are delivered reliably regardless of which SwiftUI gesture is active.
 private final class ScrollMonitor: ObservableObject {
     /// Returns true when it used the event.
     var handler: ((NSEvent) -> Bool)?
+    /// Pointer position in the canvas, nil when outside it. Not published: read on events only.
+    var pointer: CGPoint?
     private var monitor: Any?
 
     func start() {
         guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .magnify, .smartMagnify]) { [weak self] event in
             self?.handler?(event) == true ? nil : event
         }
     }
@@ -124,9 +128,7 @@ struct CanvasView: View {
     @Binding var zoomAt100: CGFloat
 
     @State private var rendered: Rendered?
-    @State private var hovering = false
     @State private var panStart: CGPoint?
-    @State private var magnifyStart: CGFloat?
     @State private var cropDrag: CropDrag?
     @State private var draftCrop: CGRect?
     @State private var draftSplit: CGFloat?
@@ -164,25 +166,9 @@ struct CanvasView: View {
             .contentShape(Rectangle())
             .gesture(dragGesture(layout))
             .simultaneousGesture(
-                MagnifyGesture()
-                    .onChanged { value in
-                        guard tool == .view else { return }
-                        if magnifyStart == nil { magnifyStart = zoom }
-                        zoom = clampZoom((magnifyStart ?? zoom) * value.magnification, layout)
-                    }
-                    .onEnded { _ in magnifyStart = nil }
-            )
-            .simultaneousGesture(
                 SpatialTapGesture(count: 2).onEnded { value in
                     guard tool == .view else { return }
-                    if zoom > 1.01 {
-                        zoom = 1
-                        center = CGPoint(x: 0.5, y: 0.5)
-                    } else {
-                        let target = layout.unitPoint(value.location)
-                        zoom = clampZoom(zoomFor100(layout), layout)
-                        center = target
-                    }
+                    toggleZoom(at: value.location, layout)
                 }
             )
             .simultaneousGesture(
@@ -195,7 +181,12 @@ struct CanvasView: View {
                     }
                 }
             )
-            .onHover { hovering = $0 }
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let point): scroll.pointer = point
+                case .ended: scroll.pointer = nil
+                }
+            }
             .onChange(of: zoomFor100(layout), initial: true) { _, value in zoomAt100 = value }
             .task(id: renderKey(layout)) { await render(layout) }
         }
@@ -277,10 +268,41 @@ struct CanvasView: View {
 
     // MARK: - Pan, zoom, scroll
 
+    /// Changes zoom while keeping the image point under `anchor` (canvas coordinates) in place.
+    private func setZoom(_ newZoom: CGFloat, anchor: CGPoint, _ layout: CanvasLayout) {
+        let z = clampZoom(newZoom, layout)
+        let unit = layout.unitPoint(anchor)
+        zoom = z
+        center = CGPoint(
+            x: unit.x - (anchor.x - layout.container.width / 2) / (layout.fitted.width * z),
+            y: unit.y - (anchor.y - layout.container.height / 2) / (layout.fitted.height * z)
+        )
+    }
+
+    /// Fit <-> 100%, zooming in on `point`.
+    private func toggleZoom(at point: CGPoint, _ layout: CanvasLayout) {
+        if zoom > 1.01 {
+            zoom = 1
+            center = CGPoint(x: 0.5, y: 0.5)
+        } else {
+            setZoom(zoomFor100(layout), anchor: point, layout)
+        }
+    }
+
     private func handleScroll(_ event: NSEvent, _ layout: CanvasLayout) -> Bool {
-        guard hovering, tool == .view else { return false }
+        guard let pointer = scroll.pointer, tool == .view else { return false }
+        switch event.type {
+        case .magnify:
+            setZoom(zoom * (1 + event.magnification), anchor: pointer, layout)
+            return true
+        case .smartMagnify:
+            toggleZoom(at: pointer, layout)
+            return true
+        default:
+            break
+        }
         if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.option) {
-            zoom = clampZoom(zoom * exp(event.scrollingDeltaY * 0.01), layout)
+            setZoom(zoom * exp(event.scrollingDeltaY * 0.01), anchor: pointer, layout)
             return true
         }
         guard zoom > 1.001 else { return false }
