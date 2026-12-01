@@ -96,6 +96,27 @@ public struct ToneMapper: Sendable {
         return pow(Self.applyLook(display, look: look, channel: c), Self.displayGamma)
     }
 
+    /// Warmth and tint that render `sample` (scan transmittance of something that should be
+    /// gray) as neutral. Call on a mapper whose own warmth and tint are zero.
+    public func neutralBalance(for sample: SIMD3<Float>) -> (warmth: Float, tint: Float) {
+        var level = SIMD3<Float>()
+        let scale: Float
+        if filmType.isPositive {
+            for c in 0..<3 { level[c] = log2(max(sample[c], FilmAnalyzer.minTransmittance) / max(white[c], 1e-6)) }
+            scale = Self.slideColorStops
+        } else {
+            for c in 0..<3 {
+                let range = max(analysis.dHigh[c] - analysis.dLow[c], 1e-4)
+                level[c] = (FilmAnalyzer.density(sample[c]) - analysis.dLow[c]) / range
+            }
+            scale = Self.colorScale
+        }
+        // Offsets are scale * (w + t/2, -t, -w + t/2); solve for red and blue to meet green.
+        let a = level.y - level.x
+        let b = level.y - level.z
+        return (warmth: (a - b) / (2 * scale), tint: (a + b) / (3 * scale))
+    }
+
     /// RGB float triplets sampling `value` over input 0...1, for `CIColorCurves`.
     public func lutData(size: Int = 4096) -> Data {
         var lut = [Float](repeating: 0, count: size * 3)

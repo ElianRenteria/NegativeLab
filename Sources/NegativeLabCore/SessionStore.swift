@@ -20,9 +20,12 @@ public struct SessionFrame: Codable, Equatable, Sendable {
     public var presetID: String?
     /// nil = use the batch dust setting.
     public var dust: DustStrength?
+    /// Rejected frames are skipped on export. nil in sessions saved before this existed.
+    public var rejected: Bool?
 
     public init(sourcePath: String, halfIndex: Int?, geometry: FrameGeometry, adjustments: Adjustments,
-                presetID: String? = nil, dust: DustStrength? = nil) {
+                presetID: String? = nil, dust: DustStrength? = nil, rejected: Bool? = nil) {
+        self.rejected = rejected
         self.sourcePath = sourcePath
         self.halfIndex = halfIndex
         self.geometry = geometry

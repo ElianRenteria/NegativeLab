@@ -1,6 +1,7 @@
 import CoreGraphics
 import CoreImage
 import Foundation
+import ImageIO
 
 public enum RawLoader {
     public enum LoadError: LocalizedError {
@@ -60,6 +61,17 @@ public enum RawLoader {
             if s < 1 { image = image.transformed(by: CGAffineTransform(scaleX: s, y: s)) }
         }
         return atOrigin(image)
+    }
+
+    /// Full pixel size of a scan as displayed (orientation applied), without decoding it.
+    public static func pixelSize(url: URL) -> CGSize? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = p[kCGImagePropertyPixelWidth] as? Int, let h = p[kCGImagePropertyPixelHeight] as? Int,
+              w > 0, h > 0
+        else { return nil }
+        let orientation = p[kCGImagePropertyOrientation] as? Int ?? 1
+        return orientation >= 5 ? CGSize(width: h, height: w) : CGSize(width: w, height: h)
     }
 
     static func atOrigin(_ image: CIImage) -> CIImage {
