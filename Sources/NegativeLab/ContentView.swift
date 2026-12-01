@@ -49,7 +49,7 @@ struct ContentView: View {
         }
         .animation(.easeOut(duration: 0.15), value: dropTargeted)
         .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
+            ToolbarItem(placement: .primaryAction) {
                 Button {
                     model.openPanel()
                 } label: {
@@ -57,15 +57,25 @@ struct ContentView: View {
                 }
                 .tint(Theme.neutralTint)
                 .help("Add scan files or a folder (⌘O)")
+            }
+            // Its own item, with room inside the pill and away from the window corner.
+            ToolbarItem(placement: .primaryAction) {
                 Button {
                     showExport = true
                 } label: {
-                    Label("Export", systemImage: "square.and.arrow.up")
-                        .labelStyle(.titleAndIcon)
+                    HStack(spacing: 7) {
+                        Image(systemName: "square.and.arrow.up")
+                        Text("Export")
+                    }
+                    .fontWeight(.medium)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 2)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!model.frames.contains { !$0.rejected } || model.status != nil)
                 .help("Export every frame that is not rejected, at full resolution")
+                .padding(.leading, 6)
+                .padding(.trailing, 4)
             }
         }
         .sheet(isPresented: $showExport) { ExportSheet() }
